@@ -272,6 +272,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.starting = false; // 次のタスクを始めている途中（2回押しを防ぐ）
     this.lastView = null; // 最後に押した画面
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
+    this.writing = null; // 書いている途中のコメント画面
     this.pending = null; // ■ を押して、終わるのを待っている行
     this.recipeHand = new Map(); // 📄 を手で押して開いた・閉じた（画面と行 → {open, state, at}）
     this.viewIds = new WeakMap();
@@ -282,6 +283,9 @@ module.exports = class OtasukePlugin extends Plugin {
 
     for (const type of ["pointerdown", "click"])
       this.registerDomEvent(document, type, (e) => this.onTap(e), { capture: true });
+
+    // アプリを切り替えた時。そのまま終了されても、書いた所までは残る
+    this.registerDomEvent(document, "visibilitychange", () => { if (document.hidden && this.writing) this.writing.flush(); });
 
     this.observer = new MutationObserver(() => this.schedule());
     this.app.workspace.onLayoutReady(() => {
@@ -304,6 +308,7 @@ module.exports = class OtasukePlugin extends Plugin {
     window.clearTimeout(this.timer);
     this.hooked.forEach((view) => delete view.showRecipeRunPopover); // 元の動きに戻す
     [...this.recipes.keys()].forEach((id) => this.dropRecipe(id));
+    if (this.writing) this.writing.stop();
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
     document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
     document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu").forEach((el) => el.remove());
@@ -667,6 +672,79 @@ module.exports = class OtasukePlugin extends Plugin {
     return null;
   }
 
+  // ---- 書いた文を失わない ----
+
+  /**
+   * 欄を移った時・画面が消えた時・アプリを離れた時に、TaskChute の保存を呼ぶ。
+   * 「キャンセル」を押した時だけは、開く前の内容に戻す
+   */
+  keepWriting(modal, tap, textNow, restore, saveButton) {
+    const view = this.view();
+    const saver = view && view.taskCompletionController;
+    const find = () => view.taskInstances.find((i) => i.instanceId === tap.id);
+    let inst = view && find();
+    const able = !!inst && saver && typeof saver.saveTaskComment === "function";
+    const stars = [...modal.querySelectorAll(".star-rating")];
+    const now = () => {
+      const [focus, energy] = stars.map((s) => parseInt(s.getAttribute("data-rating") || "0", 10));
+      return { comment: textNow().trim(), focus: focus || 0, energy: energy || 0 };
+    };
+    const first = now();
+    let last = JSON.stringify(first);
+    let ended = false;
+    let timer = 0;
+    let queue = Promise.resolve();
+    const put = (data) => {
+      const key = JSON.stringify(data);
+      if (!able || key === last) return queue;
+      last = key;
+      queue = queue.then(async () => {
+        document.querySelectorAll(".notice").forEach((n) => n.otasukeSaved && n.remove()); // 「保存しました」を重ねない
+        const before = new Set(document.querySelectorAll(".notice"));
+        inst = find() || inst;
+        await saver.saveTaskComment(inst, data);
+        document.querySelectorAll(".notice").forEach((n) => { if (!before.has(n)) n.otasukeSaved = true; });
+      }).catch((err) => {
+        last = ""; // 次の機会にもう一度試す
+        console.error("[お助け] コメントの保存", err);
+        new Notice("🧭 途中の保存ができませんでした。「保存」を押してください", 8000);
+      });
+      return queue;
+    };
+    const flush = () => { window.clearTimeout(timer); return ended ? queue : put(now()); };
+    // 「保存」「キャンセル」を押しても欄を離れたことになるので、少し待ってから保存する
+    modal.addEventListener("focusout", (e) => {
+      if (!(e.target instanceof HTMLTextAreaElement)) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(flush, 300);
+    });
+    const end = () => { ended = true; window.clearTimeout(timer); this.writing = null; };
+    let busy = false;
+    saveButton.addEventListener("click", (e) => {
+      if (busy) return;
+      end();
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      // 途中の保存が終わってから、1 つの文にまとめて TaskChute に渡す
+      queue.then(() => { busy = true; restore(); saveButton.click(); });
+    }, { capture: true });
+    const cancel = [...modal.querySelectorAll("button")].find((b) => b.matches(".mod-cancel, .cancel"));
+    if (cancel) cancel.addEventListener("click", () => {
+      end();
+      put(first).then(() => view.renderTaskList());
+    }, { capture: true });
+    this.writing = {
+      modal, flush,
+      closed: () => { const done = flush(); end(); done.then(() => view.renderTaskList()); },
+      stop: end,
+    };
+  }
+
+  /** 保存もキャンセルも押さずに、コメント画面が消えた時 */
+  afterClose() {
+    if (this.writing && !this.writing.modal.isConnected) this.writing.closed();
+  }
+
   // ---- 押した所を覚える ----
 
   onTap(e) {
@@ -693,7 +771,7 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.timer) return;
     this.timer = window.setTimeout(() => {
       this.timer = 0;
-      for (const step of ["decorateRows", "decorateRecipes", "afterStop", "addMenu", "fillModal"]) {
+      for (const step of ["decorateRows", "decorateRecipes", "afterStop", "addMenu", "afterClose", "fillModal"]) {
         // 1 つが壊れても、他は動かす
         try { this[step](); } catch (err) { console.error(`[お助け] ${step}`, err); this.warn(step, "お助けの一部が動いていません。TaskChute はそのまま使えます"); }
       }
@@ -967,8 +1045,7 @@ module.exports = class OtasukePlugin extends Plugin {
     area.value = rest;
     const restore = () => { area.value = joinComment(fields.map((f) => f.value), area.value, ask); };
     box.otasukeRestore = restore;
-    // TaskChute の保存より先に、1 つの文にまとめて渡す
-    save.addEventListener("click", restore, { capture: true, once: true });
+    this.keepWriting(modal, tap, () => joinComment(fields.map((f) => f.value), area.value, ask), restore, save);
     area.closest(".modal-content, .taskchute-comment-modal").prepend(box);
     window.setTimeout(() => fields[0].focus(), 50);
   }
