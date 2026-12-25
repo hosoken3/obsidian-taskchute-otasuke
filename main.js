@@ -32,12 +32,14 @@ const ROW = ".task-item[data-task-path]";
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const oneLine = (s) => String(s || "").replace(/\s*\n\s*/g, " ").trim();
 
-/** コメントの本文を「1つ目・2つ目・残りの感想」に分ける。行の頭の言葉で見分ける */
+const MARK = "🧭 "; // お助けで書いたコメントの先頭に付ける印
+
+/** コメントの本文を「1つ目・2つ目・残りの感想」に分ける。行の頭の言葉で見分ける（印は有っても無くても読める） */
 function splitComment(text, ask) {
   const found = ["", ""];
   const rest = [];
   for (const line of String(text || "").split("\n")) {
-    const i = ask.findIndex((label, k) => !found[k] && new RegExp(`^${esc(label)}\\s*[:：]\\s*\\S`).test(line));
+    const i = ask.findIndex((label, k) => !found[k] && new RegExp(`^(?:🧭\\s*)?${esc(label)}\\s*[:：]\\s*\\S`).test(line));
     if (i >= 0) found[i] = line.replace(/^[^:：]*[:：]\s*/, "").trim();
     else rest.push(line);
   }
@@ -46,7 +48,7 @@ function splitComment(text, ask) {
 
 function joinComment(answers, rest, ask) {
   const head = ask.map((label, i) => (oneLine(answers[i]) ? `${label}: ${oneLine(answers[i])}` : "")).filter(Boolean).join("\n");
-  return [head, String(rest || "").trim()].filter(Boolean).join("\n\n");
+  return [head && MARK + head, String(rest || "").trim()].filter(Boolean).join("\n\n");
 }
 
 const nameOf = (path) => String(path || "").split("/").pop().replace(/\.md$/, "");
