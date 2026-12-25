@@ -166,3 +166,23 @@ body.otasuke-done :is(.task-item.completed, .otasuke-sample) {
   font-size: var(--font-ui-small);
   text-align: center;
 }
+
+/* 消す前の確認: 名前が多くても、ボタンはいつも見える */
+.otasuke-confirm ul {
+  max-height: 40vh;
+  margin: 0 0 16px;
+  padding: 8px 8px 8px 28px;
+  overflow-y: auto;
+  background: var(--background-secondary);
+  border-radius: 8px;
+}
+
+.otasuke-confirm-foot {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.otasuke-confirm-foot button {
+  min-height: 44px;
+}

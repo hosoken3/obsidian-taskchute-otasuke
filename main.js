@@ -11,6 +11,8 @@
  *
  * 完了したタスクの行に色を付ける（設定画面で色を変える・切る）
  *
+ * 設定画面から、今日の未実行を一覧から消す・ルーティンを全部外す（どちらもノートと記録は残る）
+ *
  * TaskChute Plus 本体は書き換えない。画面の目印（class）を頼りに足すだけ。
  * 目印が見つからない時は何も足さず、TaskChute はいつも通り動く。
  * 書いた言葉は TaskChute の普通のコメントとして保存される（お助けを消しても残る）。
@@ -24,6 +26,7 @@ const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "�
 // プラグイン全体の設定（data.json）。hint が空なら DEFAULT_HINT を使う
 const DEFAULT_COLOR = "#2e9e5b";
 const DEFAULT_OPTS = { recipe: true, hint: ["", ""], done: true, color: DEFAULT_COLOR };
+const ROUTINE_KEYS = ["isRoutine", "routine_end", "obsidian_sync", "開始時刻"]; // ルーティンを外す時に変える所
 const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
 const ROW = ".task-item[data-task-path]";
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -177,6 +180,28 @@ class SettingsModal extends Modal {
 
 const stampOf = (progress) => (progress && progress.updatedAt) || 0;
 
+/** 消す前の確認。何が消えるかを名前で見せる */
+class ConfirmModal extends Modal {
+  constructor(app, { title, text, names, button, run }) {
+    super(app);
+    Object.assign(this, { title, text, names, button, run });
+  }
+  onOpen() {
+    this.modalEl.addClass("otasuke-confirm");
+    this.setTitle(this.title);
+    for (const line of this.text) this.contentEl.createEl("p", { text: line });
+    const list = this.contentEl.createEl("ul");
+    for (const name of this.names) list.createEl("li", { text: name });
+    const foot = this.contentEl.createDiv({ cls: "otasuke-confirm-foot" });
+    foot.createEl("button", { text: "やめる" }).addEventListener("click", () => this.close());
+    const go = foot.createEl("button", { cls: "mod-warning", text: this.button });
+    go.addEventListener("click", async () => { go.disabled = true; this.close(); await this.run(); });
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 /** Obsidian の設定 → TaskChuteお助け */
 class OtasukeTab extends PluginSettingTab {
   constructor(plugin) {
@@ -213,6 +238,22 @@ class OtasukeTab extends PluginSettingTab {
         t.inputEl.rows = 2;
       })
     );
+
+    new Setting(containerEl).setName("片づけ").setHeading();
+    new Setting(containerEl)
+      .setName("今日の未実行のタスクを消す")
+      .setDesc("今日の一覧から消すだけです。実行済みと実行中は消えません。ノートも残ります")
+      .addButton((b) => b.setButtonText("消す").setWarning().onClick(() => plugin.askClearIdle()));
+    new Setting(containerEl)
+      .setName("ルーティンを全削除")
+      .setDesc("全部のタスクからルーティンを外します。ノートと記録は残ります")
+      .addButton((b) => b.setButtonText("全削除").setWarning().onClick(() => plugin.askClearRoutines(() => this.display())));
+    const kept = plugin.opts.routines;
+    if (kept && kept.length)
+      new Setting(containerEl)
+        .setName("外したルーティンを元に戻す")
+        .setDesc(`${kept.length}件を、外す前の設定に戻します`)
+        .addButton((b) => b.setButtonText("元に戻す").onClick(async () => { b.setDisabled(true); await plugin.restoreRoutines(); this.display(); }));
     containerEl.createDiv({ cls: "otasuke-version", text: `TaskChuteお助け ${plugin.manifest.version}` });
   }
 }
@@ -284,6 +325,132 @@ module.exports = class OtasukePlugin extends Plugin {
 
   hints() {
     return DEFAULT_HINT.map((d, i) => this.opts.hint[i] || d);
+  }
+
+  // ---- 片づけ（設定画面のボタン） ----
+
+  /** 今日の画面にある、まだ始めていない行。今日の画面が無ければ null */
+  idleToday() {
+    const view = this.views().find((v) => this.isToday(v));
+    return view ? { view, day: view.getCurrentDateString(), rows: view.taskInstances.filter((i) => i && i.task && i.state === "idle") } : null;
+  }
+
+  askClearIdle() {
+    const now = this.idleToday();
+    if (!now) return void new Notice("🧭 TaskChute で今日の画面を開いてから、もう一度押してください", 8000);
+    if (!now.rows.length) return void new Notice("🧭 今日の未実行のタスクはありません");
+    const ids = new Set(now.rows.map((i) => i.instanceId));
+    new ConfirmModal(this.app, {
+      title: "今日の未実行を消しますか？",
+      text: [`${now.day} の一覧から、次の${ids.size}件を消します。`, "実行済みと実行中は消えません。ノートも残ります。ルーティンは次の日にまた出ます。"],
+      names: now.rows.map((i) => nameOf(i.task.path || "") || i.task.name),
+      button: `${ids.size}件を消す`,
+      run: () => this.clearIdle(now.day, ids),
+    }).open();
+  }
+
+  /**
+   * TaskChute の「削除」は、ルーティンでないタスクのノートをゴミ箱へ送る。それは使わず、
+   * 「この日のこの行だけ消した」印（temporary）を付ける。同じタスクの実行済みの行には効かない
+   */
+  async clearIdle(day, ids) {
+    try {
+      const now = this.idleToday();
+      if (!now || now.day !== day) throw new Error("画面の日付が変わった");
+      const { view } = now;
+      await view.ensureDayStateForCurrentDate();
+      const rows = now.rows.filter((i) => ids.has(i.instanceId) && i.state === "idle"); // 確認の間に始めた物は残す
+      const state = view.getCurrentDayState();
+      const at = Date.now();
+      const gone = new Set(rows.map((i) => i.instanceId));
+      const marks = rows.map((i) => ({ instanceId: i.instanceId, path: i.task.path, deletionType: "temporary", timestamp: at, deletedAt: at, taskId: i.task.taskId }));
+      const dups = (state.duplicatedInstances || []).filter((d) => gone.has(d.instanceId));
+      if (dups.length) state.duplicatedInstances = state.duplicatedInstances.filter((d) => !gone.has(d.instanceId));
+      // あとから足し直した時に2行にならないように、TaskChute と同じ「隠した」印も付ける。
+      // この印はタスク全体に効くので、実行済み・実行中の行があるタスクには付けない
+      const copies = new Set(dups.map((d) => d.instanceId));
+      const busy = new Set(view.taskInstances.filter((i) => !gone.has(i.instanceId)).map((i) => i.task.path));
+      const hidden = Array.isArray(state.hiddenRoutines) ? [...state.hiddenRoutines] : [];
+      for (const i of rows) {
+        const path = i.task.path;
+        if (copies.has(i.instanceId) || busy.has(path)) continue;
+        const same = hidden.findIndex((h) => h && (typeof h === "string" ? h === path : h.path === path && !h.instanceId));
+        if (same >= 0) hidden.splice(same, 1);
+        hidden.push({ path, instanceId: null, hiddenAt: at });
+      }
+      state.hiddenRoutines = hidden;
+      view.dayStateManager.setDeleted([...view.dayStateManager.getDeleted(day), ...marks], day);
+      await view.persistDayState(day);
+      for (const v of this.views()) await v.reloadTasksAndRestore({ runBoundaryCheck: true });
+      const left = this.idleToday();
+      const still = left ? left.rows.filter((i) => gone.has(i.instanceId)).length : 0;
+      if (still) throw new Error(`${still}件が残った`);
+      new Notice(`🧭 未実行の${rows.length}件を、今日の一覧から消しました`);
+    } catch (e) {
+      console.error("[お助け] 未実行を消す", e);
+      new Notice("🧭 消せなかったタスクがあります。今日の一覧を見てください", 8000);
+    }
+  }
+
+  askClearRoutines(done) {
+    const files = this.taskFiles().filter((f) => ((this.app.metadataCache.getFileCache(f) || {}).frontmatter || {}).isRoutine === true);
+    if (!files.length) return void new Notice("🧭 ルーティンはありません");
+    new ConfirmModal(this.app, {
+      title: "ルーティンを全削除しますか？",
+      text: [`次の${files.length}件から、ルーティンを外します。明日から自動で出なくなります。`, "ノートと記録は残ります。この画面の「元に戻す」で戻せます。"],
+      names: files.map((f) => f.basename).sort((a, b) => a.localeCompare(b, "ja")),
+      button: `${files.length}件を全削除`,
+      run: async () => { await this.clearRoutines(files); done(); },
+    }).open();
+  }
+
+  /** TaskChute の「ルーティンを外す」と同じ書き換え。変える所の元の値を先に控えておく */
+  async clearRoutines(files) {
+    const today = this.dayKey(new Date());
+    const kept = new Map((this.opts.routines || []).map((r) => [r.path, r]));
+    for (const f of files) {
+      const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter || {};
+      kept.set(f.path, { path: f.path, was: Object.fromEntries(ROUTINE_KEYS.filter((k) => k in fm).map((k) => [k, fm[k]])) });
+    }
+    await this.saveOpts({ routines: [...kept.values()] });
+    let bad = 0;
+    for (const f of files) {
+      try {
+        await this.app.fileManager.processFrontMatter(f, (fm) => {
+          fm.isRoutine = false;
+          fm.routine_end = today;
+          delete fm.obsidian_sync;
+          delete fm["開始時刻"];
+        });
+      } catch (e) { bad++; console.error("[お助け] ルーティンを外す", f.path, e); }
+    }
+    await this.reloadViews();
+    new Notice(bad ? `🧭 ${bad}件は外せませんでした。もう一度押してください` : `🧭 ${files.length}件のルーティンを外しました`, 8000);
+  }
+
+  async restoreRoutines() {
+    const left = [];
+    let count = 0;
+    for (const r of this.opts.routines || []) {
+      const file = this.app.vault.getAbstractFileByPath(r.path);
+      if (!(file instanceof TFile)) { left.push(r); continue; }
+      try {
+        await this.app.fileManager.processFrontMatter(file, (fm) => {
+          if (fm.isRoutine === true) return; // 自分でもう一度ルーティンにした物は触らない
+          for (const k of ROUTINE_KEYS) { if (k in r.was) fm[k] = r.was[k]; else delete fm[k]; }
+        });
+        count++;
+      } catch (e) { left.push(r); console.error("[お助け] ルーティンを戻す", r.path, e); }
+    }
+    await this.saveOpts({ routines: left });
+    await this.reloadViews();
+    new Notice(`🧭 ${count}件を元に戻しました${left.length ? `。${left.length}件はノートが見つからず、戻せませんでした` : ""}`, 8000);
+  }
+
+  /** ノートの読み直しが終わるのを少し待ってから、一覧を作り直す */
+  async reloadViews() {
+    await new Promise((ok) => window.setTimeout(ok, 500));
+    for (const v of this.views()) await v.reloadTasksAndRestore({ runBoundaryCheck: true });
   }
 
   // ---- 設定（タスクのノートに置く） ----
