@@ -213,6 +213,7 @@ class OtasukeTab extends PluginSettingTab {
         t.inputEl.rows = 2;
       })
     );
+    containerEl.createDiv({ cls: "otasuke-version", text: `TaskChuteお助け ${plugin.manifest.version}` });
   }
 }
 
@@ -229,6 +230,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.pending = null; // ■ を押して、終わるのを待っている行
     this.recipeHand = new Map(); // 📄 を手で押して開いた・閉じた（instanceId → {open, state, at}）
+    this.hooked = new Set(); // showRecipeRunPopover を受け取っている画面
     this.recipes = new Map(); // 行の下に出しているレシピ（instanceId → 部品）
     this.warned = new Set();
 
@@ -254,6 +256,7 @@ module.exports = class OtasukePlugin extends Plugin {
     document.body.classList.remove("otasuke-done");
     document.body.style.removeProperty("--otasuke-done");
     window.clearTimeout(this.timer);
+    this.hooked.forEach((view) => delete view.showRecipeRunPopover); // 元の動きに戻す
     [...this.recipes.keys()].forEach((id) => this.dropRecipe(id));
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
     document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
@@ -493,11 +496,6 @@ module.exports = class OtasukePlugin extends Plugin {
     if (recipe && !recipe.contains(el) && !el.closest(".recipe-task-badge")) document.body.click();
     const row = el && el.closest(ROW);
     if (!row) return;
-    if (e.type === "click" && el.closest(".recipe-task-badge") && this.toggleRecipe(row.getAttribute("data-instance-id"))) {
-      e.preventDefault();
-      e.stopImmediatePropagation(); // TaskChute の小窓は開かない
-      return;
-    }
     const tap = { path: row.getAttribute("data-task-path"), id: row.getAttribute("data-instance-id"), at: Date.now() };
     if (el.closest(".comment-button, .settings-task-button")) this.lastTap = tap;
     const conf = this.conf(tap.path);
@@ -611,18 +609,36 @@ module.exports = class OtasukePlugin extends Plugin {
     return running && this.opts.recipe;
   }
 
-  /** 📄 を押した時。行の下に出せない時は false を返し、TaskChute の小窓にまかせる */
-  toggleRecipe(id) {
-    const view = this.view();
-    const inst = this.recipeBase(view) && view.taskInstances.find((i) => i.instanceId === id);
-    if (!inst || !inst.task || !inst.task.recipePath) return false;
-    this.recipeHand.set(id, { open: !this.wantsRecipe(inst), state: inst.state, at: Date.now() });
+  /**
+   * 📄 を押すと、TaskChute は画面の showRecipeRunPopover を呼ぶ。それを受け取り、小窓の代わりに行の下で開け閉めする。
+   * 押したことを見張る方法だと、端末によって押し方（click / touchend）が違い、取りこぼす
+   */
+  hookRecipe() {
+    const mine = this;
+    for (const { view } of this.app.workspace.getLeavesOfType("taskchute-view")) {
+      if (!this.recipeBase(view) || typeof view.showRecipeRunPopover !== "function" || !Array.isArray(view.taskInstances)) continue;
+      if (Object.prototype.hasOwnProperty.call(view, "showRecipeRunPopover")) continue;
+      const original = view.showRecipeRunPopover;
+      view.showRecipeRunPopover = function (inst, anchor) {
+        if (!mine.toggleRecipe(inst)) return original.call(this, inst, anchor);
+      };
+      this.hooked.add(view);
+    }
+  }
+
+  /** 開け閉めする。行の下に出せない時は false を返し、TaskChute の小窓にまかせる */
+  toggleRecipe(inst) {
+    if (!inst || !inst.task || !inst.task.recipePath || !this.rowOf(inst.instanceId)) return false;
+    const hand = this.recipeHand.get(inst.instanceId);
+    if (hand && Date.now() - hand.at < 350) return true; // 1回押したのが2回届いた
+    this.recipeHand.set(inst.instanceId, { open: !this.wantsRecipe(inst), state: inst.state, at: Date.now() });
     this.schedule();
     return true;
   }
 
   /** 行の下に、レシピを出しておく。行は作り直されるので、そのたびに同じ部品を付け直す */
   decorateRecipes() {
+    this.hookRecipe();
     const view = this.view();
     const base = this.recipeBase(view);
     const live = new Set();

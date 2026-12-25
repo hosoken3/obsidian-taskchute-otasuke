@@ -159,3 +159,10 @@ body.otasuke-done :is(.task-item.completed, .otasuke-sample) {
   border-radius: 10px;
   scroll-margin-bottom: 96px; /* 下に浮いているボタンの列に隠れないように */
 }
+
+.otasuke-version {
+  padding: 16px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  text-align: center;
+}
