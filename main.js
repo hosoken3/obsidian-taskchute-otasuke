@@ -1,0 +1,566 @@
+/*
+ * TaskChuteお助け（自分専用・公開しない）
+ *
+ * することは 2 つだけ:
+ *   1. ONにしたタスクを ■ で止めたら、コメント画面を開いて「現在地」「次の一手」を聞く
+ *   2. 次に始める時、そのタスクの行に前回の「次の一手」を見せる
+ * if-then モードでは代わりに、設定に書いた「終わったら → 〇〇」をいつも行に見せる（2つは聞かない）
+ * 「次のタスク」を選んでおくと、■ で止めた時に「次はこれ」と出し、押したらそのタスクを始める
+ *
+ * TaskChute Plus 本体は書き換えない。画面の目印（class）を頼りに足すだけ。
+ * 目印が見つからない時は何も足さず、TaskChute はいつも通り動く。
+ * 書いた言葉は TaskChute の普通のコメントとして保存される（お助けを消しても残る）。
+ */
+"use strict";
+const { Plugin, Modal, FuzzySuggestModal, Setting, Notice, TFile } = require("obsidian");
+
+const DEFAULT_ASK = ["現在地", "次の一手"];
+// 書き方: 止めた時の欄に薄い文字で出す見本。タスクごとに変えられる
+const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "〇〇を開いて、△△を1つ□□する。"];
+const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
+const ROW = ".task-item[data-task-path]";
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const oneLine = (s) => String(s || "").replace(/\s*\n\s*/g, " ").trim();
+
+/** コメントの本文を「1つ目・2つ目・残りの感想」に分ける。行の頭の言葉で見分ける */
+function splitComment(text, ask) {
+  const found = ["", ""];
+  const rest = [];
+  for (const line of String(text || "").split("\n")) {
+    const i = ask.findIndex((label, k) => !found[k] && new RegExp(`^${esc(label)}\\s*[:：]\\s*\\S`).test(line));
+    if (i >= 0) found[i] = line.replace(/^[^:：]*[:：]\s*/, "").trim();
+    else rest.push(line);
+  }
+  return { answers: found, rest: rest.join("\n").trim() };
+}
+
+function joinComment(answers, rest, ask) {
+  const head = ask.map((label, i) => (oneLine(answers[i]) ? `${label}: ${oneLine(answers[i])}` : "")).filter(Boolean).join("\n");
+  return [head, String(rest || "").trim()].filter(Boolean).join("\n\n");
+}
+
+const nameOf = (path) => String(path || "").split("/").pop().replace(/\.md$/, "");
+
+/** 「次のタスク」を選ぶ画面。今日の一覧にあるものを上に出す */
+class PickModal extends FuzzySuggestModal {
+  constructor(plugin, file, done) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.file = file;
+    this.done = done;
+    this.setPlaceholder("次のタスクを選ぶ（文字で探せます）");
+  }
+  getItems() {
+    const today = this.plugin.todayPaths();
+    const files = this.plugin.taskFiles().filter((f) => f.path !== this.file.path);
+    const rank = (f) => (today.includes(f.path) ? today.indexOf(f.path) : Infinity);
+    files.sort((a, b) => (rank(a) === rank(b) ? a.basename.localeCompare(b.basename, "ja") : rank(a) - rank(b)));
+    return ["", ...files.map((f) => f.path)];
+  }
+  getItemText(path) {
+    return path ? nameOf(path) : "つながない";
+  }
+  onChooseItem(path) {
+    this.done(path);
+  }
+}
+
+/** ■ で止めた時に出す「次はこれ」 */
+class NextModal extends Modal {
+  constructor(plugin, from, conf) {
+    super(plugin.app);
+    Object.assign(this, { plugin, from, conf });
+  }
+  onOpen() {
+    this.modalEl.addClass("otasuke-go");
+    this.setTitle(`「${nameOf(this.from)}」おわり`);
+    if (this.conf.then) this.contentEl.createDiv({ text: `🧭 終わったら → ${this.conf.then}` });
+    this.contentEl.createDiv({ text: "次はこれ" });
+    this.contentEl.createDiv({ cls: "otasuke-go-name", text: nameOf(this.conf.next) });
+    const add = this.plugin.stateOf(this.conf.next) === "none";
+    const go = this.contentEl.createEl("button", { cls: "mod-cta", text: add ? "▶ 今日の一覧に足して始める" : "▶ 始める" });
+    go.addEventListener("click", () => { this.close(); this.plugin.startNext(this.conf.next); });
+    this.contentEl.createEl("button", { text: "あとで" }).addEventListener("click", () => this.close());
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class SettingsModal extends Modal {
+  constructor(plugin, file) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.file = file;
+  }
+  onOpen() {
+    const conf = this.plugin.conf(this.file.path);
+    const state = { on: conf.on, mode: conf.mode, then: conf.then, next: conf.next, ask: [...conf.ask], hint: [...conf.hint] };
+    const goal = this.plugin.goalOf(this.file.path);
+    this.modalEl.addClass("otasuke-settings");
+    this.setTitle(`🧭 「${this.file.basename}」のお助け`);
+    const use = new Setting(this.contentEl)
+      .setName("このタスクで使う")
+      .addToggle((t) => t.setValue(state.on).onChange((v) => { state.on = v; refresh(); }));
+
+    // ON の時だけ、すぐ下でモードを選ぶ
+    const pick = this.contentEl.createDiv({ cls: "otasuke-mode" });
+    pick.createDiv({ text: "どちらで使う？" });
+    const buttons = [["next", "次の一手"], ["if", "if-then"]].map(([mode, text]) => {
+      const b = pick.createEl("button", { text, attr: { type: "button" } });
+      b.addEventListener("click", () => { state.mode = mode; refresh(); });
+      return [mode, b];
+    });
+
+    const ifBox = this.contentEl.createDiv();
+    new Setting(ifBox).setName("これが終わったら").setDesc("行の下に、いつも出ます").setClass("otasuke-hint").addTextArea((t) => {
+      t.setPlaceholder(DEFAULT_THEN).setValue(state.then).onChange((v) => (state.then = v));
+      t.inputEl.rows = 2;
+      this.thenEl = t.inputEl;
+    });
+    new Setting(ifBox).setName("次のタスク").setDesc("止めた時に「次はこれ」と出ます。押すと始まります").setClass("otasuke-pick").addButton((b) => {
+      const label = () => b.setButtonText(state.next ? nameOf(state.next) : "選んでいません");
+      label();
+      b.onClick(() => new PickModal(this.plugin, this.file, (path) => { state.next = path; label(); }).open());
+    });
+
+    const nextBox = this.contentEl.createDiv();
+    const refresh = () => {
+      const isIf = state.mode === "if";
+      use.setDesc(!state.on ? "今は使っていません" : isIf ? "終わったらやることを、行の下に出します" : "止めた時に2つ聞き、次に始める時に見せます");
+      pick.toggle(state.on);
+      ifBox.toggle(state.on && isIf);
+      nextBox.toggle(state.on && !isIf);
+      for (const [mode, b] of buttons) {
+        b.toggleClass("mod-cta", mode === state.mode);
+        b.setAttribute("aria-pressed", String(mode === state.mode));
+      }
+    };
+    new Setting(nextBox).setName("目標").setDesc(goal ? `🎯 ${goal}` : "まだありません。TaskChute の「🎯 ゴールを設定」でつなぎます");
+    ["聞く言葉 1", "聞く言葉 2（次に始める時に見せる）"].forEach((name, i) => {
+      new Setting(nextBox).setName(name).addText((t) =>
+        t.setPlaceholder(DEFAULT_ASK[i]).setValue(state.ask[i]).onChange((v) => (state.ask[i] = v))
+      );
+      new Setting(nextBox).setName("書き方").setDesc("止めた時、欄に薄い文字で出ます").setClass("otasuke-hint").addTextArea((t) => {
+        t.setPlaceholder(DEFAULT_HINT[i]).setValue(state.hint[i]).onChange((v) => (state.hint[i] = v));
+        t.inputEl.rows = 2;
+      });
+    });
+    refresh();
+    new Setting(this.contentEl).addButton((b) =>
+      b.setButtonText("保存").setCta().onClick(async () => {
+        const then = oneLine(state.then);
+        if (state.on && state.mode === "if" && !then && !state.next) {
+          this.thenEl.focus();
+          return void new Notice("文を書くか、次のタスクを選んでください");
+        }
+        const ask = state.ask.map((a, i) => oneLine(a).replace(/[:：]/g, "") || DEFAULT_ASK[i]);
+        if (ask[0] === ask[1]) return void new Notice("2つの言葉を別々にしてください");
+        const hint = state.hint.map((h, i) => oneLine(h) || DEFAULT_HINT[i]);
+        await this.plugin.saveConf(this.file, state.on, ask, hint, state.mode, then, state.next);
+        this.close();
+        new Notice(state.on ? "お助けを ON にしました" : "お助けを OFF にしました");
+      })
+    );
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+module.exports = class OtasukePlugin extends Plugin {
+  onload() {
+    this.records = new Map(); // 月のログ: パス → { mtime, rows }
+    this.override = new Map(); // 保存した直後の設定（キャッシュが追いつくまで）
+    this.starting = false; // 次のタスクを始めている途中（2回押しを防ぐ）
+    this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
+    this.pending = null; // ■ を押して、終わるのを待っている行
+    this.warned = new Set();
+
+    for (const type of ["pointerdown", "click"])
+      this.registerDomEvent(document, type, (e) => this.onTap(e), { capture: true });
+
+    this.observer = new MutationObserver(() => this.schedule());
+    this.app.workspace.onLayoutReady(() => {
+      this.observer.observe(document.body, { childList: true, subtree: true });
+      this.refreshRecords();
+      this.schedule();
+    });
+    this.registerEvent(this.app.metadataCache.on("changed", (file) => {
+      if (this.override.delete(file.path) || document.querySelector(ROW)) this.schedule();
+    }));
+    this.registerEvent(this.app.vault.on("modify", (f) => {
+      if (/-tasks\.json$/.test(f.path)) this.refreshRecords();
+    }));
+  }
+
+  onunload() {
+    this.observer.disconnect();
+    window.clearTimeout(this.timer);
+    // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
+    document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
+    document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu").forEach((el) => el.remove());
+    document.querySelectorAll(".otasuke-on").forEach((el) => el.classList.remove("otasuke-on"));
+  }
+
+  // ---- 設定（タスクのノートに置く） ----
+
+  conf(path) {
+    if (this.override.has(path)) return this.override.get(path);
+    const file = this.app.vault.getAbstractFileByPath(path || "");
+    const fm = file instanceof TFile ? (this.app.metadataCache.getFileCache(file) || {}).frontmatter || {} : {};
+    const ask = Array.isArray(fm.otasuke_ask) ? fm.otasuke_ask : [];
+    const hint = Array.isArray(fm.otasuke_hint) ? fm.otasuke_hint : [];
+    return {
+      on: fm.otasuke === true,
+      mode: fm.otasuke_mode === "if" ? "if" : "next",
+      then: typeof fm.otasuke_then === "string" ? oneLine(fm.otasuke_then) : "",
+      next: this.findTask(fm.otasuke_next, path),
+      ask: DEFAULT_ASK.map((d, i) => oneLine(ask[i]) || d),
+      hint: DEFAULT_HINT.map((d, i) => oneLine(hint[i]) || d),
+      taskId: fm.taskId,
+      goal: fm.goal,
+    };
+  }
+
+  async saveConf(file, on, ask, hint = DEFAULT_HINT, mode = this.conf(file.path).mode, then = this.conf(file.path).then, next = this.conf(file.path).next) {
+    const before = this.conf(file.path);
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (on) fm.otasuke = true;
+      else delete fm.otasuke;
+      if (ask.some((a, i) => a !== DEFAULT_ASK[i])) fm.otasuke_ask = ask;
+      else delete fm.otasuke_ask;
+      if (hint.some((h, i) => h !== DEFAULT_HINT[i])) fm.otasuke_hint = hint;
+      else delete fm.otasuke_hint;
+      // OFF にしてもモードを変えても、書いた文は残す
+      if (mode === "if") fm.otasuke_mode = "if";
+      else delete fm.otasuke_mode;
+      if (then) fm.otasuke_then = then;
+      else delete fm.otasuke_then;
+      // リンクで書くと、タスクの名前を変えた時に Obsidian が直してくれる
+      const name = nameOf(next);
+      if (name) fm.otasuke_next = /[#^|[\]]/.test(name) ? name : `[[${name}]]`;
+      else delete fm.otasuke_next;
+    });
+    this.override.set(file.path, { ...before, on, ask, hint: [...hint], mode, then, next });
+    this.schedule();
+  }
+
+  goalOf(path) {
+    const m = /^\[\[([^\]|#]+)/.exec(String(this.conf(path).goal || "").trim());
+    return m ? m[1].split("/").pop().replace(/^Goal\s*-\s*/, "").trim() : "";
+  }
+
+  /** ノートに書いた「次のタスク」→ パス。同じフォルダを先に見る。無ければ名前のまま返す */
+  findTask(value, from) {
+    const raw = typeof value === "string" ? value.trim() : "";
+    const m = /^\[\[([^\]|#]+)/.exec(raw);
+    const link = m ? m[1].trim() : raw;
+    if (!link) return "";
+    const near = `${from.split("/").slice(0, -1).join("/")}/${nameOf(link)}.md`;
+    if (this.app.vault.getAbstractFileByPath(near) instanceof TFile) return near;
+    const file = this.app.metadataCache.getFirstLinkpathDest(link, from);
+    return file ? file.path : nameOf(link);
+  }
+
+  // ---- 次のタスク（TaskChute の画面が持つ一覧と「始める」を借りる） ----
+
+  /** 開いている TaskChute の画面。中身の形が違えば null */
+  view() {
+    const views = this.app.workspace.getLeavesOfType("taskchute-view").map((l) => l.view)
+      .filter((v) => v && Array.isArray(v.taskInstances) && typeof v.startInstance === "function" && typeof v.getCurrentDateString === "function");
+    return views.find((v) => v.containerEl.getClientRects().length > 0) || views[0] || null;
+  }
+
+  dayKey(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  /** 今日の画面か。夜中は、TaskChute が前の日の画面のままなので、5時までは昨日も今日とみなす */
+  isToday(view) {
+    if (!view) return false;
+    const now = new Date();
+    const shown = view.getCurrentDateString();
+    return shown === this.dayKey(now) || (now.getHours() < 5 && shown === this.dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)));
+  }
+
+  instancesOf(path) {
+    const view = this.view();
+    return view ? view.taskInstances.filter((i) => i && i.task && i.task.path === path) : [];
+  }
+
+  todayPaths() {
+    const view = this.view();
+    return view ? [...new Set(view.taskInstances.map((i) => i && i.task && i.task.path).filter(Boolean))] : [];
+  }
+
+  taskFiles() {
+    let folder = "TaskChute/Task";
+    try { folder = this.app.plugins.plugins["taskchute-plus"].pathManager.getTaskFolderPath() || folder; } catch (e) { /* いつもの場所を使う */ }
+    return this.app.vault.getMarkdownFiles().filter((f) => {
+      if (!f.path.startsWith(`${folder}/`)) return false;
+      const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter;
+      return !(fm && fm.ai_task === true); // AI のタスクは、始めると AI が動くので出さない
+    });
+  }
+
+  /** "missing" ノートが無い / "running" / "idle" / "done" / "none" 今日の一覧に無い */
+  stateOf(path) {
+    if (!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) return "missing";
+    const states = this.instancesOf(path).map((i) => i.state);
+    return ["running", "idle", "done"].find((s) => states.includes(s)) || "none";
+  }
+
+  async startNext(path) {
+    if (this.starting) return;
+    this.starting = true;
+    try {
+      const view = this.view();
+      if (!this.isToday(view)) return void new Notice("🧭 今日の画面に戻してから押してください");
+      let state = this.stateOf(path);
+      const now = new Date();
+      if (state === "none" && view.getCurrentDateString() !== this.dayKey(now)) {
+        // 夜中で、まだ昨日の画面。昨日に足すと2つに増えるので、今日の画面に移ってから探す
+        view.currentDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        await view.reloadTasksAndRestore({ runBoundaryCheck: true });
+        if (view.taskHeaderController && view.taskHeaderController.refreshDateLabel) view.taskHeaderController.refreshDateLabel(); // 上の日付も今日に
+        state = this.stateOf(path);
+      }
+      if (state === "running" || state === "done") return void new Notice(state === "done" ? "🧭 今日はもう済んでいます" : "🧭 もう始まっています");
+      if (state === "none") {
+        const day = view.getCurrentDateString();
+        await view.taskReuseService.reuseTaskAtDate(path, day);
+        view.invalidateDayStateCache(day);
+        await view.reloadTasksAndRestore({ runBoundaryCheck: true });
+      }
+      const next = this.instancesOf(path).find((i) => i.state === "idle");
+      if (!next) throw new Error("一覧に見つからない");
+      await view.startInstance(next);
+      if (next.state !== "running") throw new Error("始まらなかった");
+    } catch (e) {
+      console.error("[お助け] 次のタスク", e);
+      new Notice(`🧭 「${nameOf(path)}」を始められませんでした。一覧の ▶ を押してください`, 8000);
+    } finally {
+      this.starting = false;
+      this.schedule();
+    }
+  }
+
+  /** 止めた時に2つ聞くタスクか（if-then は聞かない） */
+  asks(path) {
+    const { on, mode } = this.conf(path);
+    return on && mode === "next";
+  }
+
+  // ---- 前回の言葉（TaskChute のログから読むだけ） ----
+
+  logFolder() {
+    try {
+      return this.app.plugins.plugins["taskchute-plus"].pathManager.getLogDataPath() || "TaskChute/Log";
+    } catch (e) {
+      return "TaskChute/Log";
+    }
+  }
+
+  async refreshRecords() {
+    if (this.reading) return void (this.readAgain = true);
+    this.reading = true;
+    try {
+      const now = new Date();
+      const paths = [0, 1, 2].map((back) => {
+        const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
+        return `${this.logFolder()}/${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-tasks.json`;
+      });
+      for (const path of paths) {
+        const stat = await this.app.vault.adapter.stat(path);
+        if (!stat) { this.records.delete(path); continue; }
+        const old = this.records.get(path);
+        if (old && old.mtime === stat.mtime && old.size === stat.size) continue;
+        try {
+          const days = JSON.parse(await this.app.vault.adapter.read(path)).taskExecutions || {};
+          const rows = [];
+          for (const date of Object.keys(days))
+            for (const r of Array.isArray(days[date]) ? days[date] : [])
+              if (r && r.executionComment) rows.push({ date, key: `${date} ${r.startTime || ""}`, taskId: r.taskId, taskPath: r.taskPath, comment: String(r.executionComment) });
+          rows.sort((a, b) => (a.key < b.key ? 1 : -1));
+          this.records.set(path, { mtime: stat.mtime, size: stat.size, rows });
+        } catch (e) {
+          console.warn("[お助け] ログを読めませんでした（書き込みの途中かもしれません）", path, e);
+        }
+      }
+    } finally {
+      this.reading = false;
+      if (this.readAgain) { this.readAgain = false; this.refreshRecords(); }
+    }
+    this.schedule();
+  }
+
+  /** そのタスクで、いちばん新しく書いた「次の一手」 */
+  lastOf(path) {
+    const { ask, taskId } = this.conf(path);
+    for (const month of [...this.records.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1)))
+      for (const r of month[1].rows) {
+        if (!(taskId && r.taskId ? r.taskId === taskId : r.taskPath === path)) continue;
+        const { answers } = splitComment(r.comment, ask);
+        if (answers[1]) return { next: answers[1], now: answers[0], date: r.date };
+      }
+    return null;
+  }
+
+  // ---- 押した所を覚える ----
+
+  onTap(e) {
+    const el = e.target instanceof Element ? e.target : null;
+    const row = el && el.closest(ROW);
+    if (!row) return;
+    const tap = { path: row.getAttribute("data-task-path"), id: row.getAttribute("data-instance-id"), at: Date.now() };
+    if (el.closest(".comment-button, .settings-task-button")) this.lastTap = tap;
+    const conf = this.conf(tap.path);
+    if (el.closest(".play-stop-button.stop") && conf.on && (conf.mode === "next" || conf.next)) this.pending = tap;
+  }
+
+  rowOf(id) {
+    return [...document.querySelectorAll(ROW)].find((r) => r.getAttribute("data-instance-id") === id && r.getClientRects().length > 0);
+  }
+
+  // ---- 画面に足す ----
+
+  schedule() {
+    if (this.timer) return;
+    this.timer = window.setTimeout(() => {
+      this.timer = 0;
+      for (const step of ["decorateRows", "afterStop", "addMenu", "fillModal"]) {
+        // 1 つが壊れても、他は動かす
+        try { this[step](); } catch (err) { console.error(`[お助け] ${step}`, err); this.warn(step, "お助けの一部が動いていません。TaskChute はそのまま使えます"); }
+      }
+    }, 60);
+  }
+
+  warn(key, text) {
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    new Notice(`🧭 ${text}`, 8000);
+  }
+
+  decorateRows() {
+    document.querySelectorAll(ROW).forEach((row) => {
+      const path = row.getAttribute("data-task-path");
+      const { on, mode, then, next, ask } = this.conf(path);
+      const isIf = mode === "if";
+      const show = on && (isIf ? !!(then || next) : !row.classList.contains("completed")); // if-then は終わった後も見せる
+      let el = row.querySelector(".otasuke-next");
+      row.classList.toggle("otasuke-on", show);
+      if (!show) { if (el) el.remove(); return; }
+      const last = isIf ? null : this.lastOf(path);
+      const day = last ? last.date.split("-").slice(1).map(Number).join("/") : "";
+      const text = isIf ? "" : last ? `🧭 ${ask[1]}（${day}）: ${last.next}` : "🧭 お助けON";
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "otasuke-next";
+        row.appendChild(el);
+      }
+      el.classList.toggle("otasuke-then", isIf);
+      if (isIf) return this.drawThen(el, then, next, row.classList.contains("completed"));
+      delete el.dataset.key;
+      if (el.textContent !== text) el.textContent = text;
+    });
+  }
+
+  /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる */
+  drawThen(el, then, next, done) {
+    const state = next ? this.stateOf(next) : "";
+    const button = done && (state === "idle" || state === "none") && this.isToday(this.view());
+    const key = JSON.stringify([then, next, state, button]);
+    if (el.dataset.key === key) return; // 同じなら描き直さない
+    el.dataset.key = key;
+    el.textContent = "";
+    if (then) el.createDiv({ text: `🧭 終わったら → ${then}` });
+    if (!next) return;
+    const name = nameOf(next);
+    if (button) {
+      const b = el.createEl("button", { cls: "otasuke-next-go mod-cta", text: `▶ 次：${name}`, attr: { type: "button" } });
+      b.addEventListener("click", (e) => { e.stopPropagation(); this.startNext(next); });
+      return;
+    }
+    const note = { running: "（実行中）", done: "（今日は済み）", missing: "（見つかりません）" }[state] || "";
+    el.createDiv({ text: `🧭 次のタスク → ${name}${note}` });
+  }
+
+  /** ■ で終わったら、次の一手は 💬 を代わりに押す。if-then は「次はこれ」を出す */
+  afterStop() {
+    const p = this.pending;
+    if (!p) return;
+    if (Date.now() - p.at > 15000) return void (this.pending = null);
+    const row = this.rowOf(p.id);
+    if (row && !row.classList.contains("completed")) return; // まだ止まっていない
+    this.pending = null;
+    const conf = this.conf(p.path);
+    if (conf.mode === "if") {
+      const stopped = this.instancesOf(p.path).some((i) => i.instanceId === p.id && i.state === "done");
+      if (stopped && this.isToday(this.view()) && ["idle", "none"].includes(this.stateOf(conf.next))) new NextModal(this, p.path, conf).open();
+      return;
+    }
+    window.setTimeout(() => {
+      const r = this.rowOf(p.id);
+      const button = r && r.querySelector(".comment-button:not([disabled])");
+      if (button && !document.querySelector(".taskchute-comment-modal")) button.click();
+      window.setTimeout(() => {
+        if (!document.querySelector(".taskchute-comment-modal")) new Notice("🧭 コメント画面を開けませんでした。終わったタスクの 💬 を押すと書けます", 8000);
+      }, 2500);
+    }, 250);
+  }
+
+  addMenu() {
+    const menu = document.querySelector(".task-settings-tooltip");
+    if (!menu || menu.querySelector(".otasuke-menu") || !this.lastTap) return;
+    const file = this.app.vault.getAbstractFileByPath(this.lastTap.path || "");
+    if (!(file instanceof TFile)) return;
+    const item = document.createElement("div");
+    item.className = "tooltip-item otasuke-menu";
+    item.textContent = this.conf(file.path).on ? "🧭 お助けを設定（ON）" : "🧭 お助けを設定";
+    item.addEventListener("click", (e) => {
+      e.stopPropagation();
+      menu.remove();
+      new SettingsModal(this, file).open();
+    });
+    const goal = menu.querySelector(".task-goal-menu-item");
+    if (goal) goal.after(item);
+    else menu.appendChild(item);
+    // 1 行増えた分、画面の下にはみ出さないように上げる
+    const over = menu.getBoundingClientRect().bottom - window.innerHeight + 8;
+    if (over > 0) menu.style.setProperty("--taskchute-tooltip-top", `${Math.max(0, menu.getBoundingClientRect().top - over)}px`);
+  }
+
+  fillModal() {
+    const modal = document.querySelector(".taskchute-comment-modal");
+    if (!modal || modal.querySelector(".otasuke-box")) return;
+    const tap = this.lastTap;
+    if (!tap || !this.asks(tap.path)) return;
+    if (modal.otasukeSkip || (!modal.otasukeSeen && Date.now() - tap.at > 5000)) return void (modal.otasukeSkip = true); // 別の所から開いた画面
+    modal.otasukeSeen = true;
+    const area = modal.querySelector(".taskchute-comment-setting textarea");
+    const save = modal.querySelector("button.form-button.create");
+    if (!area || !save) return; // まだ描いている途中。次の変化でもう一度来る
+
+    const { ask, hint } = this.conf(tap.path);
+    const { answers, rest } = splitComment(area.value, ask);
+    const goal = this.goalOf(tap.path);
+    const box = document.createElement("div");
+    box.className = "otasuke-box";
+    if (goal) box.createDiv({ cls: "otasuke-goal", text: `🎯 ${goal}` });
+    const fields = ask.map((label, i) => {
+      const wrap = box.createEl("label", { cls: "otasuke-field" });
+      wrap.createSpan({ text: label });
+      const input = wrap.createEl("textarea", { attr: { rows: "2", placeholder: hint[i] } });
+      input.value = answers[i];
+      return input;
+    });
+    area.value = rest;
+    const restore = () => { area.value = joinComment(fields.map((f) => f.value), area.value, ask); };
+    box.otasukeRestore = restore;
+    // TaskChute の保存より先に、1 つの文にまとめて渡す
+    save.addEventListener("click", restore, { capture: true, once: true });
+    area.closest(".modal-content, .taskchute-comment-modal").prepend(box);
+    window.setTimeout(() => fields[0].focus(), 50);
+  }
+};

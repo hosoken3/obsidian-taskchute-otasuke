@@ -1,0 +1,130 @@
+.task-item.otasuke-on {
+  flex-wrap: wrap;
+}
+
+/* 折り返しを許しても、名前とボタンは今まで通り同じ段に置く */
+.task-item.otasuke-on > .task-item__main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 行の下に出す「次の一手」。下の1段をまるごと使う */
+.otasuke-next {
+  flex: 1 0 100%;
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  padding: 2px 10px 8px 10px;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.otasuke-box {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.otasuke-goal {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.otasuke-field {
+  display: grid;
+  gap: 4px;
+}
+
+.otasuke-field > span {
+  font-weight: var(--font-semibold);
+}
+
+.otasuke-field > textarea {
+  width: 100%;
+  min-height: 3.4em;
+  font-size: 16px; /* これより小さいと、スマホで入力時に画面が拡大されることがある */
+  resize: vertical;
+}
+
+/* 設定画面: 書き方は聞く言葉の下に、幅いっぱいで置く */
+.otasuke-settings .otasuke-hint {
+  flex-wrap: wrap;
+  border-top: none;
+  padding-top: 0;
+}
+
+.otasuke-settings .otasuke-hint .setting-item-control {
+  flex: 1 0 100%;
+}
+
+.otasuke-settings .otasuke-hint textarea {
+  width: 100%;
+  font-size: 16px;
+}
+
+/* if-then の文。終わったタスクの行でも薄くしない */
+.otasuke-next.otasuke-then {
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+  text-decoration: none;
+}
+
+/* 設定画面: 「次の一手」「if-then」を横に2つ並べる */
+.otasuke-mode {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 0 0 16px;
+}
+
+.otasuke-mode > div {
+  grid-column: 1 / -1;
+}
+
+.otasuke-mode > button {
+  width: 100%;
+  min-height: 44px;
+}
+
+/* 次のタスク: 終わった行に出るボタン */
+.otasuke-next .otasuke-next-go {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  margin-top: 4px;
+  padding: 8px 12px;
+  text-align: left;
+  white-space: normal;
+}
+
+/* 設定画面: 次のタスクを選ぶボタンは横いっぱい */
+.otasuke-pick {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.otasuke-pick .setting-item-control button {
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  white-space: normal;
+}
+
+/* 止めた時の「次はこれ」 */
+.otasuke-go button {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 8px;
+}
+
+.otasuke-go-name {
+  margin: 4px 0 12px;
+  font-size: 1.2em;
+  font-weight: var(--font-semibold);
+}
