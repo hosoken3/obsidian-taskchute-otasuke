@@ -336,9 +336,9 @@ module.exports = class OtasukePlugin extends Plugin {
 
   // ---- 片づけ（設定画面のボタン） ----
 
-  /** 今日の画面にある、まだ始めていない行。今日の画面が無ければ null */
+  /** 今日の画面にある、まだ始めていない行。今日の画面が無ければ null。消すので、夜中でも昨日は今日とみなさない */
   idleToday() {
-    const view = this.views().find((v) => this.isToday(v));
+    const view = this.views().find((v) => v.getCurrentDateString() === this.dayKey(new Date()));
     return view ? { view, day: view.getCurrentDateString(), rows: view.taskInstances.filter((i) => i && i.task && i.state === "idle") } : null;
   }
 
