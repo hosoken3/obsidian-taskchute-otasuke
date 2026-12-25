@@ -581,7 +581,7 @@ module.exports = class OtasukePlugin extends Plugin {
       if (!this.isToday(view)) return void new Notice("🧭 今日の画面に戻してから押してください");
       let state = this.stateOf(path);
       const now = new Date();
-      if ((state === "none" || state === "done") && view.getCurrentDateString() !== this.dayKey(now)) {
+      if (state !== "running" && view.getCurrentDateString() !== this.dayKey(now)) {
         // 夜中で、まだ昨日の画面。昨日に足すと2つに増えるので、今日の画面に移ってから探す
         view.currentDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         await view.reloadTasksAndRestore({ runBoundaryCheck: true });
@@ -595,10 +595,14 @@ module.exports = class OtasukePlugin extends Plugin {
         view.invalidateDayStateCache(day);
         await view.reloadTasksAndRestore({ runBoundaryCheck: true });
       }
-      // 今日もう済んでいたら、☑ を押した時と同じように、もう1つ足して始める
-      const next = state === "done"
-        ? await view.duplicateInstance(this.instancesOf(path).filter((i) => i.state === "done").pop(), true, undefined, { suppressNotice: true })
-        : this.instancesOf(path).find((i) => i.state === "idle");
+      // 今日の一覧に同じタスクがあれば、必ず1つ複製してから始める。未実行の数は減らない
+      let next = this.instancesOf(path).filter((i) => i.state === (state === "none" ? "idle" : state)).pop();
+      if (state !== "none") {
+        const copy = await view.duplicateInstance(next, true, undefined, { suppressNotice: true });
+        if (!copy) throw new Error("複製できなかった");
+        // 未実行があれば複製の方を残す。TaskChute 3.1.9 は、複製だけが済むと元のルーティンを一覧から隠すため
+        if (state === "done") next = copy;
+      }
       if (!next) throw new Error("一覧に見つからない");
       await view.startInstance(next);
       if (next.state !== "running") throw new Error("始まらなかった");
