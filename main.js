@@ -6,7 +6,8 @@
  *   2. 次に始める時、そのタスクの行に前回の「次の一手」を見せる
  * if-then モードでは代わりに、設定に書いた「終わったら → 〇〇」をいつも行に見せる（2つは聞かない）
  * 「次のタスク」を選んでおくと、■ で止めた時に「次はこれ」と出し、押したらそのタスクを始める
- * レシピがつながったタスクは、実行中だけ行の下にレシピを出す（お助けが OFF のタスクでも。設定画面で切れる）
+ * レシピがつながったタスクは、実行中だけ行の下にレシピを出す（お助けが OFF のタスクでも。設定画面で切れる）。
+ * 行の 📄 を押した時も、小窓ではなく行の下に出す（もう一度押すと閉じる）
  *
  * 完了したタスクの行に色を付ける（設定画面で色を変える・切る）
  *
@@ -227,6 +228,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.starting = false; // 次のタスクを始めている途中（2回押しを防ぐ）
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.pending = null; // ■ を押して、終わるのを待っている行
+    this.recipeHand = new Map(); // 📄 を手で押して開いた・閉じた（instanceId → {open, state, at}）
     this.recipes = new Map(); // 行の下に出しているレシピ（instanceId → 部品）
     this.warned = new Set();
 
@@ -491,6 +493,11 @@ module.exports = class OtasukePlugin extends Plugin {
     if (recipe && !recipe.contains(el) && !el.closest(".recipe-task-badge")) document.body.click();
     const row = el && el.closest(ROW);
     if (!row) return;
+    if (e.type === "click" && el.closest(".recipe-task-badge") && this.toggleRecipe(row.getAttribute("data-instance-id"))) {
+      e.preventDefault();
+      e.stopImmediatePropagation(); // TaskChute の小窓は開かない
+      return;
+    }
     const tap = { path: row.getAttribute("data-task-path"), id: row.getAttribute("data-instance-id"), at: Date.now() };
     if (el.closest(".comment-button, .settings-task-button")) this.lastTap = tap;
     const conf = this.conf(tap.path);
@@ -588,15 +595,40 @@ module.exports = class OtasukePlugin extends Plugin {
     }, 250);
   }
 
-  /** 実行中のタスクの行の下に、レシピを出しておく。行は作り直されるので、そのたびに同じ部品を付け直す */
+  /** レシピの部品を借りられる時だけ、その host を返す */
+  recipeBase(view) {
+    const pop = view && view.recipeRunPopover;
+    return pop && pop.host && typeof view.isRecipeFeatureEnabled === "function" && view.isRecipeFeatureEnabled() ? pop.host : null;
+  }
+
+  /** 行の下にレシピを出すか。手で押したらそれに従う。始めた・止めた時は、元の決まりに戻す */
+  wantsRecipe(inst) {
+    if (!inst.task || !inst.task.recipePath) return false;
+    const running = inst.state === "running";
+    const hand = this.recipeHand.get(inst.instanceId);
+    if (hand && (hand.state === inst.state || (hand.open && running))) return hand.open;
+    if (hand) this.recipeHand.delete(inst.instanceId);
+    return running && this.opts.recipe;
+  }
+
+  /** 📄 を押した時。行の下に出せない時は false を返し、TaskChute の小窓にまかせる */
+  toggleRecipe(id) {
+    const view = this.view();
+    const inst = this.recipeBase(view) && view.taskInstances.find((i) => i.instanceId === id);
+    if (!inst || !inst.task || !inst.task.recipePath) return false;
+    this.recipeHand.set(id, { open: !this.wantsRecipe(inst), state: inst.state, at: Date.now() });
+    this.schedule();
+    return true;
+  }
+
+  /** 行の下に、レシピを出しておく。行は作り直されるので、そのたびに同じ部品を付け直す */
   decorateRecipes() {
     const view = this.view();
-    const base = view && view.recipeRunPopover && view.recipeRunPopover.host;
-    const usable = this.opts.recipe && base && typeof view.isRecipeFeatureEnabled === "function" && view.isRecipeFeatureEnabled();
+    const base = this.recipeBase(view);
     const live = new Set();
-    for (const inst of usable ? view.taskInstances : []) {
-      const path = inst.state === "running" && inst.task && inst.task.recipePath;
-      if (!path) continue;
+    for (const inst of base ? view.taskInstances : []) {
+      if (!this.wantsRecipe(inst)) continue;
+      const path = inst.task.recipePath;
       const id = inst.instanceId;
       live.add(id);
       const row = this.rowOf(id);
@@ -606,7 +638,7 @@ module.exports = class OtasukePlugin extends Plugin {
       const r = this.recipes.get(id);
       // レシピを書き直した・日付が変わった・ほかの所でチェックした時は、作り直す
       const same = r && r.path === path && r.mtime === mtime && r.date === base.getDateKey() && r.stamp === stampOf(base.getProgress(r.key, r.date));
-      if (!same && !(r && r.loading)) this.buildRecipe(view, inst, { path, mtime }).catch((err) => { console.error("[お助け] レシピ", err); this.warn("recipe", "レシピを出せませんでした。行の 📄 からは開けます"); });
+      if (!same && !(r && r.loading)) this.buildRecipe(view, inst, { path, mtime }).catch((err) => { console.error("[お助け] レシピ", err); this.warn("recipe", "レシピを出せませんでした。TaskChute はそのまま使えます"); });
       const shown = this.recipes.get(id);
       const el = shown.el || (shown.old && shown.old.el);
       if (el && el.parentElement !== row) row.appendChild(el);
@@ -656,8 +688,9 @@ module.exports = class OtasukePlugin extends Plugin {
     if (!row) return void el.remove(); // 行が出た時に付ける
     row.appendChild(el);
     row.classList.add("otasuke-has-recipe");
-    // 始めたばかりで画面の下に隠れる時は、見える所まで動かす
-    const begun = inst.startTime ? new Date(inst.startTime).getTime() : 0;
+    // 始めた・開いたばかりで画面の下に隠れる時は、見える所まで動かす
+    const hand = this.recipeHand.get(id);
+    const begun = Math.max(inst.startTime ? new Date(inst.startTime).getTime() : 0, hand ? hand.at : 0);
     if (!old && Date.now() - begun < 10000) window.setTimeout(() => el.isConnected && el.scrollIntoView({ block: "nearest" }), 400);
   }
 
