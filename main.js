@@ -407,21 +407,24 @@ module.exports = class OtasukePlugin extends Plugin {
       if (!this.isToday(view)) return void new Notice("🧭 今日の画面に戻してから押してください");
       let state = this.stateOf(path);
       const now = new Date();
-      if (state === "none" && view.getCurrentDateString() !== this.dayKey(now)) {
+      if ((state === "none" || state === "done") && view.getCurrentDateString() !== this.dayKey(now)) {
         // 夜中で、まだ昨日の画面。昨日に足すと2つに増えるので、今日の画面に移ってから探す
         view.currentDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         await view.reloadTasksAndRestore({ runBoundaryCheck: true });
         if (view.taskHeaderController && view.taskHeaderController.refreshDateLabel) view.taskHeaderController.refreshDateLabel(); // 上の日付も今日に
         state = this.stateOf(path);
       }
-      if (state === "running" || state === "done") return void new Notice(state === "done" ? "🧭 今日はもう済んでいます" : "🧭 もう始まっています");
+      if (state === "running") return void new Notice("🧭 もう始まっています");
       if (state === "none") {
         const day = view.getCurrentDateString();
         await view.taskReuseService.reuseTaskAtDate(path, day);
         view.invalidateDayStateCache(day);
         await view.reloadTasksAndRestore({ runBoundaryCheck: true });
       }
-      const next = this.instancesOf(path).find((i) => i.state === "idle");
+      // 今日もう済んでいたら、☑ を押した時と同じように、もう1つ足して始める
+      const next = state === "done"
+        ? await view.duplicateInstance(this.instancesOf(path).filter((i) => i.state === "done").pop(), true, undefined, { suppressNotice: true })
+        : this.instancesOf(path).find((i) => i.state === "idle");
       if (!next) throw new Error("一覧に見つからない");
       await view.startInstance(next);
       if (next.state !== "running") throw new Error("始まらなかった");
@@ -552,16 +555,25 @@ module.exports = class OtasukePlugin extends Plugin {
         row.appendChild(el);
       }
       el.classList.toggle("otasuke-then", isIf);
-      if (isIf) return this.drawThen(el, then, next, row.classList.contains("completed"));
+      if (isIf) return this.drawThen(el, then, next, row);
       delete el.dataset.key;
       if (el.textContent !== text) el.textContent = text;
     });
   }
 
+  /** この行が終わった後に、次のタスクをもう始めたか */
+  followed(row, next) {
+    const view = this.view();
+    const me = view && view.taskInstances.find((i) => i.instanceId === row.getAttribute("data-instance-id"));
+    if (!me || !me.stopTime) return false;
+    const end = new Date(me.stopTime).getTime();
+    return this.instancesOf(next).some((i) => i !== me && i.startTime && new Date(i.startTime).getTime() >= end);
+  }
+
   /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる */
-  drawThen(el, then, next, done) {
+  drawThen(el, then, next, row) {
     const state = next ? this.stateOf(next) : "";
-    const button = done && (state === "idle" || state === "none") && this.isToday(this.view());
+    const button = row.classList.contains("completed") && ["idle", "none", "done"].includes(state) && this.isToday(this.view()) && !this.followed(row, next);
     const key = JSON.stringify([then, next, state, button]);
     if (el.dataset.key === key) return; // 同じなら描き直さない
     el.dataset.key = key;
@@ -589,7 +601,7 @@ module.exports = class OtasukePlugin extends Plugin {
     const conf = this.conf(p.path);
     if (conf.mode === "if") {
       const stopped = this.instancesOf(p.path).some((i) => i.instanceId === p.id && i.state === "done");
-      if (stopped && this.isToday(this.view()) && ["idle", "none"].includes(this.stateOf(conf.next))) new NextModal(this, p.path, conf).open();
+      if (stopped && this.isToday(this.view()) && ["idle", "none", "done"].includes(this.stateOf(conf.next))) new NextModal(this, p.path, conf).open();
       return;
     }
     window.setTimeout(() => {
