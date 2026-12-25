@@ -50,17 +50,17 @@
 }
 
 /* 設定画面: 書き方は聞く言葉の下に、幅いっぱいで置く */
-.otasuke-settings .otasuke-hint {
+:is(.otasuke-settings, .otasuke-tab) .otasuke-hint {
   flex-wrap: wrap;
   border-top: none;
   padding-top: 0;
 }
 
-.otasuke-settings .otasuke-hint .setting-item-control {
+:is(.otasuke-settings, .otasuke-tab) .otasuke-hint .setting-item-control {
   flex: 1 0 100%;
 }
 
-.otasuke-settings .otasuke-hint textarea {
+:is(.otasuke-settings, .otasuke-tab) .otasuke-hint textarea {
   width: 100%;
   font-size: 16px;
 }
@@ -127,4 +127,21 @@
   margin: 4px 0 12px;
   font-size: 1.2em;
   font-weight: var(--font-semibold);
+}
+
+/* 全体の設定画面 */
+/* 完了した行: 文字は薄くせず、背景と左端の線だけに色を付ける */
+body.otasuke-done :is(.task-item.completed, .otasuke-sample) {
+  background: rgba(var(--otasuke-done), 0.28);
+  box-shadow: inset 4px 0 0 rgb(var(--otasuke-done));
+}
+
+.otasuke-sample {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--background-modifier-border);
+}
+
+.otasuke-tab .otasuke-hint {
+  padding-top: var(--size-4-3, 12px);
 }

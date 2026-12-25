@@ -6,17 +6,23 @@
  *   2. 次に始める時、そのタスクの行に前回の「次の一手」を見せる
  * if-then モードでは代わりに、設定に書いた「終わったら → 〇〇」をいつも行に見せる（2つは聞かない）
  * 「次のタスク」を選んでおくと、■ で止めた時に「次はこれ」と出し、押したらそのタスクを始める
+ * レシピがつながったタスクは、▶ で始めた時にレシピを開く（お助けが OFF のタスクでも。設定画面で切れる）
+ *
+ * 完了したタスクの行に色を付ける（設定画面で色を変える・切る）
  *
  * TaskChute Plus 本体は書き換えない。画面の目印（class）を頼りに足すだけ。
  * 目印が見つからない時は何も足さず、TaskChute はいつも通り動く。
  * 書いた言葉は TaskChute の普通のコメントとして保存される（お助けを消しても残る）。
  */
 "use strict";
-const { Plugin, Modal, FuzzySuggestModal, Setting, Notice, TFile } = require("obsidian");
+const { Plugin, PluginSettingTab, Modal, FuzzySuggestModal, Setting, Notice, TFile } = require("obsidian");
 
 const DEFAULT_ASK = ["現在地", "次の一手"];
 // 書き方: 止めた時の欄に薄い文字で出す見本。タスクごとに変えられる
 const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "〇〇を開いて、△△を1つ□□する。"];
+// プラグイン全体の設定（data.json）。hint が空なら DEFAULT_HINT を使う
+const DEFAULT_COLOR = "#2e9e5b";
+const DEFAULT_OPTS = { recipe: true, hint: ["", ""], done: true, color: DEFAULT_COLOR };
 const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
 const ROW = ".task-item[data-task-path]";
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -142,7 +148,7 @@ class SettingsModal extends Modal {
         t.setPlaceholder(DEFAULT_ASK[i]).setValue(state.ask[i]).onChange((v) => (state.ask[i] = v))
       );
       new Setting(nextBox).setName("書き方").setDesc("止めた時、欄に薄い文字で出ます").setClass("otasuke-hint").addTextArea((t) => {
-        t.setPlaceholder(DEFAULT_HINT[i]).setValue(state.hint[i]).onChange((v) => (state.hint[i] = v));
+        t.setPlaceholder(this.plugin.hints()[i]).setValue(state.hint[i]).onChange((v) => (state.hint[i] = v));
         t.inputEl.rows = 2;
       });
     });
@@ -156,7 +162,7 @@ class SettingsModal extends Modal {
         }
         const ask = state.ask.map((a, i) => oneLine(a).replace(/[:：]/g, "") || DEFAULT_ASK[i]);
         if (ask[0] === ask[1]) return void new Notice("2つの言葉を別々にしてください");
-        const hint = state.hint.map((h, i) => oneLine(h) || DEFAULT_HINT[i]);
+        const hint = state.hint.map((h, i) => oneLine(h) || this.plugin.hints()[i]);
         await this.plugin.saveConf(this.file, state.on, ask, hint, state.mode, then, state.next);
         this.close();
         new Notice(state.on ? "お助けを ON にしました" : "お助けを OFF にしました");
@@ -168,13 +174,58 @@ class SettingsModal extends Modal {
   }
 }
 
+/** Obsidian の設定 → TaskChuteお助け */
+class OtasukeTab extends PluginSettingTab {
+  constructor(plugin) {
+    super(plugin.app, plugin);
+    this.plugin = plugin;
+  }
+  display() {
+    const { containerEl, plugin } = this;
+    containerEl.empty();
+    containerEl.addClass("otasuke-tab");
+    new Setting(containerEl)
+      .setName("レシピを自動で開く")
+      .setDesc("▶ で始めた時に開きます。レシピがつながったタスクだけです")
+      .addToggle((t) => t.setValue(plugin.opts.recipe).onChange((v) => plugin.saveOpts({ recipe: v })));
+
+    const paint = async (change) => { await plugin.saveOpts(change); plugin.paintDone(); };
+    let picker;
+    new Setting(containerEl)
+      .setName("完了した行に色を付ける")
+      .setDesc("丸を押すと色を選べます。↺ で最初の色に戻ります")
+      .addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("最初の色に戻す").onClick(() => { picker.setValue(DEFAULT_COLOR); paint({ color: DEFAULT_COLOR }); }))
+      .addColorPicker((c) => { picker = c; c.setValue(plugin.opts.color).onChange((color) => paint({ color })); })
+      .addToggle((t) => t.setValue(plugin.opts.done).onChange((done) => paint({ done })));
+    containerEl.createDiv({ cls: "otasuke-sample", text: "☑ 完了したタスクの見本" });
+
+    new Setting(containerEl).setName("書き方の見本").setDesc("止めた時の欄に、薄い文字で出ます。タスクごとに書き方を変えた所は、そちらが優先です").setHeading();
+    DEFAULT_ASK.forEach((label, i) =>
+      new Setting(containerEl).setName(label).setClass("otasuke-hint").addTextArea((t) => {
+        t.setPlaceholder(DEFAULT_HINT[i]).setValue(plugin.hints()[i]).onChange((v) => {
+          const hint = [...plugin.opts.hint];
+          hint[i] = oneLine(v) === DEFAULT_HINT[i] ? "" : oneLine(v);
+          plugin.saveOpts({ hint });
+        });
+        t.inputEl.rows = 2;
+      })
+    );
+  }
+}
+
 module.exports = class OtasukePlugin extends Plugin {
-  onload() {
+  async onload() {
+    const saved = (await this.loadData()) || {};
+    this.opts = { ...DEFAULT_OPTS, ...saved, hint: DEFAULT_HINT.map((_, i) => oneLine((saved.hint || [])[i])) };
+    if (!/^#[0-9a-f]{6}$/i.test(this.opts.color)) this.opts.color = DEFAULT_COLOR;
+    this.paintDone();
+    this.addSettingTab(new OtasukeTab(this));
     this.records = new Map(); // 月のログ: パス → { mtime, rows }
     this.override = new Map(); // 保存した直後の設定（キャッシュが追いつくまで）
     this.starting = false; // 次のタスクを始めている途中（2回押しを防ぐ）
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.pending = null; // ■ を押して、終わるのを待っている行
+    this.startTap = null; // ▶ を押して、始まるのを待っているタスク（レシピ用）
     this.warned = new Set();
 
     for (const type of ["pointerdown", "click"])
@@ -196,11 +247,32 @@ module.exports = class OtasukePlugin extends Plugin {
 
   onunload() {
     this.observer.disconnect();
+    document.body.classList.remove("otasuke-done");
+    document.body.style.removeProperty("--otasuke-done");
     window.clearTimeout(this.timer);
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
     document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
     document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu").forEach((el) => el.remove());
     document.querySelectorAll(".otasuke-on").forEach((el) => el.classList.remove("otasuke-on"));
+  }
+
+  // ---- 全体の設定（data.json に置く） ----
+
+  async saveOpts(change) {
+    Object.assign(this.opts, change);
+    await this.saveData(this.opts);
+  }
+
+  /** 完了した行の色。body に印と色を置き、塗るのは styles.css */
+  paintDone() {
+    const { done, color } = this.opts;
+    const rgb = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)).join(", ");
+    document.body.classList.toggle("otasuke-done", done);
+    document.body.style.setProperty("--otasuke-done", rgb);
+  }
+
+  hints() {
+    return DEFAULT_HINT.map((d, i) => this.opts.hint[i] || d);
   }
 
   // ---- 設定（タスクのノートに置く） ----
@@ -217,20 +289,20 @@ module.exports = class OtasukePlugin extends Plugin {
       then: typeof fm.otasuke_then === "string" ? oneLine(fm.otasuke_then) : "",
       next: this.findTask(fm.otasuke_next, path),
       ask: DEFAULT_ASK.map((d, i) => oneLine(ask[i]) || d),
-      hint: DEFAULT_HINT.map((d, i) => oneLine(hint[i]) || d),
+      hint: this.hints().map((d, i) => oneLine(hint[i]) || d),
       taskId: fm.taskId,
       goal: fm.goal,
     };
   }
 
-  async saveConf(file, on, ask, hint = DEFAULT_HINT, mode = this.conf(file.path).mode, then = this.conf(file.path).then, next = this.conf(file.path).next) {
+  async saveConf(file, on, ask, hint = this.hints(), mode = this.conf(file.path).mode, then = this.conf(file.path).then, next = this.conf(file.path).next) {
     const before = this.conf(file.path);
     await this.app.fileManager.processFrontMatter(file, (fm) => {
       if (on) fm.otasuke = true;
       else delete fm.otasuke;
       if (ask.some((a, i) => a !== DEFAULT_ASK[i])) fm.otasuke_ask = ask;
       else delete fm.otasuke_ask;
-      if (hint.some((h, i) => h !== DEFAULT_HINT[i])) fm.otasuke_hint = hint;
+      if (hint.some((h, i) => h !== this.hints()[i])) fm.otasuke_hint = hint;
       else delete fm.otasuke_hint;
       // OFF にしてもモードを変えても、書いた文は残す
       if (mode === "if") fm.otasuke_mode = "if";
@@ -335,6 +407,7 @@ module.exports = class OtasukePlugin extends Plugin {
       }
       const next = this.instancesOf(path).find((i) => i.state === "idle");
       if (!next) throw new Error("一覧に見つからない");
+      this.startTap = { path, at: Date.now() };
       await view.startInstance(next);
       if (next.state !== "running") throw new Error("始まらなかった");
     } catch (e) {
@@ -411,10 +484,14 @@ module.exports = class OtasukePlugin extends Plugin {
 
   onTap(e) {
     const el = e.target instanceof Element ? e.target : null;
+    // 行のボタンは押したことを外に伝えないので、開いたレシピが残る。代わりに外を押して閉じる
+    const recipe = e.type === "pointerdown" && el && document.querySelector(".recipe-run-popover");
+    if (recipe && !recipe.contains(el) && !el.closest(".recipe-task-badge")) document.body.click();
     const row = el && el.closest(ROW);
     if (!row) return;
     const tap = { path: row.getAttribute("data-task-path"), id: row.getAttribute("data-instance-id"), at: Date.now() };
     if (el.closest(".comment-button, .settings-task-button")) this.lastTap = tap;
+    if (el.closest(".play-stop-button:not(.stop):not([disabled])")) this.startTap = tap;
     const conf = this.conf(tap.path);
     if (el.closest(".play-stop-button.stop") && conf.on && (conf.mode === "next" || conf.next)) this.pending = tap;
   }
@@ -429,7 +506,7 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.timer) return;
     this.timer = window.setTimeout(() => {
       this.timer = 0;
-      for (const step of ["decorateRows", "afterStop", "addMenu", "fillModal"]) {
+      for (const step of ["decorateRows", "afterStop", "afterStart", "addMenu", "fillModal"]) {
         // 1 つが壊れても、他は動かす
         try { this[step](); } catch (err) { console.error(`[お助け] ${step}`, err); this.warn(step, "お助けの一部が動いていません。TaskChute はそのまま使えます"); }
       }
@@ -508,6 +585,21 @@ module.exports = class OtasukePlugin extends Plugin {
         if (!document.querySelector(".taskchute-comment-modal")) new Notice("🧭 コメント画面を開けませんでした。終わったタスクの 💬 を押すと書けます", 8000);
       }, 2500);
     }, 250);
+  }
+
+  /** ▶ で始まったら、行にあるレシピの印を代わりに押す。印が無ければ（レシピ無し）何もしない */
+  afterStart() {
+    const p = this.startTap;
+    if (!p) return;
+    if (!this.opts.recipe || Date.now() - p.at > 15000) return void (this.startTap = null);
+    const running = () => [...document.querySelectorAll(ROW)].find((r) => r.getAttribute("data-task-path") === p.path && r.querySelector(".play-stop-button.stop") && r.getClientRects().length > 0);
+    if (!running()) return; // まだ始まっていない
+    this.startTap = null;
+    window.setTimeout(() => {
+      const row = running();
+      const badge = row && row.querySelector(".recipe-task-badge");
+      if (badge && !document.querySelector(".recipe-run-popover, .modal-container")) badge.click();
+    }, 400);
   }
 
   addMenu() {
