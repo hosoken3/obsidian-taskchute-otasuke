@@ -1,9 +1,9 @@
-.task-item.otasuke-on {
+.task-item:is(.otasuke-on, .otasuke-has-recipe) {
   flex-wrap: wrap;
 }
 
 /* 折り返しを許しても、名前とボタンは今まで通り同じ段に置く */
-.task-item.otasuke-on > .task-item__main {
+.task-item:is(.otasuke-on, .otasuke-has-recipe) > .task-item__main {
   flex: 1 1 0;
   min-width: 0;
 }
@@ -144,4 +144,18 @@ body.otasuke-done :is(.task-item.completed, .otasuke-sample) {
 
 .otasuke-tab .otasuke-hint {
   padding-top: var(--size-4-3, 12px);
+}
+
+/* 実行中のタスクの行の下に出すレシピ */
+.otasuke-recipe {
+  flex: 1 0 100%;
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 4px 0 8px;
+  padding: 10px 12px;
+  background: var(--background-secondary);
+  border: 2px solid var(--interactive-accent);
+  border-radius: 10px;
+  scroll-margin-bottom: 96px; /* 下に浮いているボタンの列に隠れないように */
 }

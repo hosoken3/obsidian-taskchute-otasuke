@@ -6,7 +6,7 @@
  *   2. 次に始める時、そのタスクの行に前回の「次の一手」を見せる
  * if-then モードでは代わりに、設定に書いた「終わったら → 〇〇」をいつも行に見せる（2つは聞かない）
  * 「次のタスク」を選んでおくと、■ で止めた時に「次はこれ」と出し、押したらそのタスクを始める
- * レシピがつながったタスクは、▶ で始めた時にレシピを開く（お助けが OFF のタスクでも。設定画面で切れる）
+ * レシピがつながったタスクは、実行中だけ行の下にレシピを出す（お助けが OFF のタスクでも。設定画面で切れる）
  *
  * 完了したタスクの行に色を付ける（設定画面で色を変える・切る）
  *
@@ -174,6 +174,8 @@ class SettingsModal extends Modal {
   }
 }
 
+const stampOf = (progress) => (progress && progress.updatedAt) || 0;
+
 /** Obsidian の設定 → TaskChuteお助け */
 class OtasukeTab extends PluginSettingTab {
   constructor(plugin) {
@@ -185,9 +187,9 @@ class OtasukeTab extends PluginSettingTab {
     containerEl.empty();
     containerEl.addClass("otasuke-tab");
     new Setting(containerEl)
-      .setName("レシピを自動で開く")
-      .setDesc("▶ で始めた時に開きます。レシピがつながったタスクだけです")
-      .addToggle((t) => t.setValue(plugin.opts.recipe).onChange((v) => plugin.saveOpts({ recipe: v })));
+      .setName("レシピをタスクの下に出す")
+      .setDesc("実行中のタスクの下に、チェックリストを出しておきます")
+      .addToggle((t) => t.setValue(plugin.opts.recipe).onChange(async (v) => { await plugin.saveOpts({ recipe: v }); plugin.schedule(); }));
 
     const paint = async (change) => { await plugin.saveOpts(change); plugin.paintDone(); };
     let picker;
@@ -225,7 +227,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.starting = false; // 次のタスクを始めている途中（2回押しを防ぐ）
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.pending = null; // ■ を押して、終わるのを待っている行
-    this.startTap = null; // ▶ を押して、始まるのを待っているタスク（レシピ用）
+    this.recipes = new Map(); // 行の下に出しているレシピ（instanceId → 部品）
     this.warned = new Set();
 
     for (const type of ["pointerdown", "click"])
@@ -250,6 +252,7 @@ module.exports = class OtasukePlugin extends Plugin {
     document.body.classList.remove("otasuke-done");
     document.body.style.removeProperty("--otasuke-done");
     window.clearTimeout(this.timer);
+    [...this.recipes.keys()].forEach((id) => this.dropRecipe(id));
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
     document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
     document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu").forEach((el) => el.remove());
@@ -407,7 +410,6 @@ module.exports = class OtasukePlugin extends Plugin {
       }
       const next = this.instancesOf(path).find((i) => i.state === "idle");
       if (!next) throw new Error("一覧に見つからない");
-      this.startTap = { path, at: Date.now() };
       await view.startInstance(next);
       if (next.state !== "running") throw new Error("始まらなかった");
     } catch (e) {
@@ -491,7 +493,6 @@ module.exports = class OtasukePlugin extends Plugin {
     if (!row) return;
     const tap = { path: row.getAttribute("data-task-path"), id: row.getAttribute("data-instance-id"), at: Date.now() };
     if (el.closest(".comment-button, .settings-task-button")) this.lastTap = tap;
-    if (el.closest(".play-stop-button:not(.stop):not([disabled])")) this.startTap = tap;
     const conf = this.conf(tap.path);
     if (el.closest(".play-stop-button.stop") && conf.on && (conf.mode === "next" || conf.next)) this.pending = tap;
   }
@@ -506,7 +507,7 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.timer) return;
     this.timer = window.setTimeout(() => {
       this.timer = 0;
-      for (const step of ["decorateRows", "afterStop", "afterStart", "addMenu", "fillModal"]) {
+      for (const step of ["decorateRows", "decorateRecipes", "afterStop", "addMenu", "fillModal"]) {
         // 1 つが壊れても、他は動かす
         try { this[step](); } catch (err) { console.error(`[お助け] ${step}`, err); this.warn(step, "お助けの一部が動いていません。TaskChute はそのまま使えます"); }
       }
@@ -587,19 +588,87 @@ module.exports = class OtasukePlugin extends Plugin {
     }, 250);
   }
 
-  /** ▶ で始まったら、行にあるレシピの印を代わりに押す。印が無ければ（レシピ無し）何もしない */
-  afterStart() {
-    const p = this.startTap;
-    if (!p) return;
-    if (!this.opts.recipe || Date.now() - p.at > 15000) return void (this.startTap = null);
-    const running = () => [...document.querySelectorAll(ROW)].find((r) => r.getAttribute("data-task-path") === p.path && r.querySelector(".play-stop-button.stop") && r.getClientRects().length > 0);
-    if (!running()) return; // まだ始まっていない
-    this.startTap = null;
-    window.setTimeout(() => {
-      const row = running();
-      const badge = row && row.querySelector(".recipe-task-badge");
-      if (badge && !document.querySelector(".recipe-run-popover, .modal-container")) badge.click();
-    }, 400);
+  /** 実行中のタスクの行の下に、レシピを出しておく。行は作り直されるので、そのたびに同じ部品を付け直す */
+  decorateRecipes() {
+    const view = this.view();
+    const base = view && view.recipeRunPopover && view.recipeRunPopover.host;
+    const usable = this.opts.recipe && base && typeof view.isRecipeFeatureEnabled === "function" && view.isRecipeFeatureEnabled();
+    const live = new Set();
+    for (const inst of usable ? view.taskInstances : []) {
+      const path = inst.state === "running" && inst.task && inst.task.recipePath;
+      if (!path) continue;
+      const id = inst.instanceId;
+      live.add(id);
+      const row = this.rowOf(id);
+      if (!row) continue;
+      const file = this.app.vault.getAbstractFileByPath(path);
+      const mtime = file instanceof TFile ? file.stat.mtime : 0;
+      const r = this.recipes.get(id);
+      // レシピを書き直した・日付が変わった・ほかの所でチェックした時は、作り直す
+      const same = r && r.path === path && r.mtime === mtime && r.date === base.getDateKey() && r.stamp === stampOf(base.getProgress(r.key, r.date));
+      if (!same && !(r && r.loading)) this.buildRecipe(view, inst, { path, mtime }).catch((err) => { console.error("[お助け] レシピ", err); this.warn("recipe", "レシピを出せませんでした。行の 📄 からは開けます"); });
+      const shown = this.recipes.get(id);
+      const el = shown.el || (shown.old && shown.old.el);
+      if (el && el.parentElement !== row) row.appendChild(el);
+      row.classList.toggle("otasuke-has-recipe", !!el);
+    }
+    for (const id of [...this.recipes.keys()]) if (!live.has(id)) this.dropRecipe(id);
+  }
+
+  /** TaskChute のレシピの小窓と同じ部品を作り、行の中へ移す。チェックは TaskChute と同じ所に残る */
+  async buildRecipe(view, inst, { path, mtime }) {
+    const id = inst.instanceId;
+    const { host: base, constructor: Popover } = view.recipeRunPopover;
+    const old = this.recipes.get(id);
+    const r = { path, mtime, date: base.getDateKey(), key: "", stamp: 0, el: null, old, loading: true };
+    this.recipes.set(id, r);
+    r.pop = new Popover({
+      ...base,
+      getProgress: (key, date) => {
+        const now = base.getProgress(key, date);
+        Object.assign(r, { key, date, stamp: stampOf(now) });
+        return now;
+      },
+      setProgress: (key, value, date) => { r.stamp = stampOf(value); base.setProgress(key, value, date); },
+      onProgressChanged: () => {}, // 一覧を作り直さない（画面が動かないように）
+      openRecipeEditor: (p) => { this.dropRecipe(id); base.openRecipeEditor(p); this.schedule(); },
+    });
+    try {
+      await r.pop.show(inst, document.createElement("span"));
+    } finally {
+      r.loading = false;
+      if (old) { old.pop.close(); r.old = null; }
+    }
+    const el = r.pop.popover;
+    if (this.recipes.get(id) !== r) return void r.pop.close(); // 待つ間に終わった
+    if (!el) return;
+    // 小窓は外を押すと閉じる。行の下では閉じないので、その仕掛けを外す
+    const doc = r.pop.outsideHandlerDocument || document;
+    for (const type of ["click", "touchend"]) doc.removeEventListener(type, r.pop.outsideHandler);
+    (r.pop.escapeKeyDocument || document).removeEventListener("keydown", r.pop.escapeKeyHandler);
+    r.pop.outsideHandler = r.pop.escapeKeyHandler = null;
+    el.className = "otasuke-recipe";
+    el.setAttribute("role", "group");
+    ["aria-modal", "tabindex", "style"].forEach((a) => el.removeAttribute(a));
+    ["click", "contextmenu"].forEach((type) => el.addEventListener(type, (e) => e.stopPropagation()));
+    r.el = el;
+    const row = this.rowOf(id);
+    if (!row) return void el.remove(); // 行が出た時に付ける
+    row.appendChild(el);
+    row.classList.add("otasuke-has-recipe");
+    // 始めたばかりで画面の下に隠れる時は、見える所まで動かす
+    const begun = inst.startTime ? new Date(inst.startTime).getTime() : 0;
+    if (!old && Date.now() - begun < 10000) window.setTimeout(() => el.isConnected && el.scrollIntoView({ block: "nearest" }), 400);
+  }
+
+  dropRecipe(id) {
+    const r = this.recipes.get(id);
+    if (!r) return;
+    this.recipes.delete(id);
+    for (const x of [r, r.old]) {
+      if (x && x.el) { const row = x.el.closest(ROW); if (row) row.classList.remove("otasuke-has-recipe"); }
+      if (x && x.pop) x.pop.close();
+    }
   }
 
   addMenu() {
