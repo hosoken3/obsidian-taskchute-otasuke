@@ -1,7 +1,7 @@
 {
   "id": "taskchute-otasuke",
   "name": "TaskChuteお助け",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "minAppVersion": "1.5.0",
   "description": "タスクを止めた時に「現在地」「次の一手」を聞き、次に始める時に見せる。if-then モードでは「終わったら → 〇〇」を行に見せ、次のタスクへつなぐ。実行中のタスクの下にレシピを出す。自分専用。",
   "author": "hosoken",

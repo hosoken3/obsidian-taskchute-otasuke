@@ -18,14 +18,14 @@
  * 書いた言葉は TaskChute の普通のコメントとして保存される（お助けを消しても残る）。
  */
 "use strict";
-const { Plugin, PluginSettingTab, Modal, FuzzySuggestModal, Setting, Notice, TFile } = require("obsidian");
+const { Plugin, PluginSettingTab, Modal, FuzzySuggestModal, Setting, Notice, TFile, setIcon } = require("obsidian");
 
 const DEFAULT_ASK = ["現在地", "次の一手"];
 // 書き方: 止めた時の欄に薄い文字で出す見本。タスクごとに変えられる
 const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "〇〇を開いて、△△を1つ□□する。"];
 // プラグイン全体の設定（data.json）。hint が空なら DEFAULT_HINT を使う
 const DEFAULT_COLOR = "#2e9e5b";
-const DEFAULT_OPTS = { recipe: true, hint: ["", ""], done: true, color: DEFAULT_COLOR };
+const DEFAULT_OPTS = { recipe: true, hint: ["", ""], done: true, color: DEFAULT_COLOR, skip: [] };
 const ROUTINE_KEYS = ["isRoutine", "routine_end", "obsidian_sync", "開始時刻"]; // ルーティンを外す時に変える所
 const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
 const ROW = ".task-item[data-task-path]";
@@ -264,6 +264,7 @@ module.exports = class OtasukePlugin extends Plugin {
   async onload() {
     const saved = (await this.loadData()) || {};
     this.opts = { ...DEFAULT_OPTS, ...saved, hint: DEFAULT_HINT.map((_, i) => oneLine((saved.hint || [])[i])) };
+    if (!Array.isArray(this.opts.skip)) this.opts.skip = [];
     if (!/^#[0-9a-f]{6}$/i.test(this.opts.color)) this.opts.color = DEFAULT_COLOR;
     this.paintDone();
     this.addSettingTab(new OtasukeTab(this));
@@ -273,6 +274,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.lastView = null; // 最後に押した画面
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.writing = null; // 書いている途中のコメント画面
+    this.pop = null; // 開いている小さなメニュー
     this.late = new Set(); // 開いてから止めた if-then の行。前の日の画面でも、次へつなぐ
     this.pending = null; // ■ を押して、終わるのを待っている行
     this.recipeHand = new Map(); // 📄 を手で押して開いた・閉じた（画面と行 → {open, state, at}）
@@ -309,6 +311,7 @@ module.exports = class OtasukePlugin extends Plugin {
     document.body.style.removeProperty("--otasuke-done");
     window.clearTimeout(this.timer);
     this.hooked.forEach((view) => delete view.showRecipeRunPopover); // 元の動きに戻す
+    this.closePop();
     this.started.forEach((view) => delete view.startInstance);
     [...this.recipes.keys()].forEach((id) => this.dropRecipe(id));
     if (this.writing) this.writing.stop();
@@ -886,21 +889,63 @@ module.exports = class OtasukePlugin extends Plugin {
     return this.instancesOf(next).some((i) => i !== me && i.startTime && new Date(i.startTime).getTime() >= end);
   }
 
+  /** ⋯ のすぐ下に、TaskChute の ⋯ と同じ形の小さなメニューを出す。もう一度押すか、外を押すと閉じる */
+  openPop(button, text, run) {
+    const again = this.pop && this.pop.button === button;
+    this.closePop();
+    if (again) return;
+    const el = document.body.createDiv({ cls: "otasuke-pop" });
+    const item = el.createEl("button", { attr: { type: "button" } });
+    setIcon(item.createSpan(), "x");
+    item.createSpan({ text });
+    item.addEventListener("click", (e) => { e.stopPropagation(); this.closePop(); run(); });
+    const b = button.getBoundingClientRect();
+    const { width, height } = el.getBoundingClientRect();
+    const below = b.bottom + 4;
+    el.style.left = `${Math.max(8, Math.min(b.right, window.innerWidth - 8) - width)}px`;
+    el.style.top = `${below + height > window.innerHeight - 90 ? Math.max(8, b.top - height - 4) : below}px`; // 下のバーに重なる時は上に出す
+    const outside = (e) => { if (!el.contains(e.target) && !button.contains(e.target)) this.closePop(); };
+    for (const type of ["pointerdown", "scroll"]) document.addEventListener(type, outside, true);
+    this.pop = { button, close: () => { el.remove(); for (const type of ["pointerdown", "scroll"]) document.removeEventListener(type, outside, true); } };
+  }
+
+  closePop() {
+    if (this.pop) this.pop.close();
+    this.pop = null;
+  }
+
+  /** 終わった行の「次のタスク」だけを消す。つないだ設定は残るので、次の回はまた出る */
+  async skipNext(id) {
+    await this.saveOpts({ skip: [...this.opts.skip.filter((x) => x !== id), id].slice(-200) });
+    this.schedule();
+    new Notice("🧭 今回だけ消しました。次の回はまた出ます");
+  }
+
   /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる */
   drawThen(el, then, next, row) {
-    const state = next ? this.stateOf(next) : "";
     const id = row.getAttribute("data-instance-id");
+    if (this.opts.skip.includes(id)) next = "";
+    const state = next ? this.stateOf(next) : "";
     const button = row.classList.contains("completed") && ["idle", "none", "done"].includes(state) && (this.isToday(this.view()) || this.late.has(id)) && !this.followed(row, next);
     const key = JSON.stringify([then, next, state, button]);
     if (el.dataset.key === key) return; // 同じなら描き直さない
     el.dataset.key = key;
     el.textContent = "";
+    el.hidden = !then && !next; // 消した後に、すき間を残さない
     if (then) el.createDiv({ text: `🧭 終わったら → ${then}` });
     if (!next) return;
     const name = nameOf(next);
     if (button) {
-      const b = el.createEl("button", { cls: "otasuke-next-go mod-cta", text: `▶ 次：${name}`, attr: { type: "button" } });
+      const line = el.createDiv({ cls: "otasuke-next-line" });
+      const b = line.createEl("button", { cls: "otasuke-next-go mod-cta", text: `▶ 次：${name}`, attr: { type: "button" } });
       b.addEventListener("click", (e) => { e.stopPropagation(); this.startNext(next, id); });
+      // 触っただけで消えないように、メニューで選んでから消す
+      const more = line.createEl("button", { cls: "otasuke-next-more", attr: { type: "button", "aria-label": "次のタスクのメニュー" } });
+      setIcon(more, "more-horizontal");
+      more.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openPop(more, "今回だけ消す", () => this.skipNext(id));
+      });
       return;
     }
     const note = { running: "（実行中）", missing: "（見つかりません）" }[state] || "";
