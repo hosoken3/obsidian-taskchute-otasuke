@@ -79,9 +79,9 @@ class PickModal extends FuzzySuggestModal {
 
 /** ■ で止めた時に出す「次はこれ」 */
 class NextModal extends Modal {
-  constructor(plugin, from, conf) {
+  constructor(plugin, from, conf, id) {
     super(plugin.app);
-    Object.assign(this, { plugin, from, conf });
+    Object.assign(this, { plugin, from, conf, id });
   }
   onOpen() {
     this.modalEl.addClass("otasuke-go");
@@ -91,7 +91,7 @@ class NextModal extends Modal {
     this.contentEl.createDiv({ cls: "otasuke-go-name", text: nameOf(this.conf.next) });
     const add = this.plugin.stateOf(this.conf.next) === "none";
     const go = this.contentEl.createEl("button", { cls: "mod-cta", text: add ? "▶ 今日の一覧に足して始める" : "▶ 始める" });
-    go.addEventListener("click", () => { this.close(); this.plugin.startNext(this.conf.next); });
+    go.addEventListener("click", () => { this.close(); this.plugin.startNext(this.conf.next, this.id); });
     this.contentEl.createEl("button", { text: "あとで" }).addEventListener("click", () => this.close());
   }
   onClose() {
@@ -273,6 +273,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.lastView = null; // 最後に押した画面
     this.lastTap = null; // 最後に押した行（⋯ と 💬 用）
     this.writing = null; // 書いている途中のコメント画面
+    this.late = new Set(); // 開いてから止めた if-then の行。前の日の画面でも、次へつなぐ
     this.pending = null; // ■ を押して、終わるのを待っている行
     this.recipeHand = new Map(); // 📄 を手で押して開いた・閉じた（画面と行 → {open, state, at}）
     this.viewIds = new WeakMap();
@@ -579,16 +580,18 @@ module.exports = class OtasukePlugin extends Plugin {
     return ["running", "idle", "done"].find((s) => states.includes(s)) || "none";
   }
 
-  async startNext(path) {
+  /** from は、終わった行。今止めた行からなら、前の日の画面でも始める */
+  async startNext(path, from) {
     if (this.starting) return;
     this.starting = true;
     try {
       const view = this.view();
-      if (!this.isToday(view)) return void new Notice("🧭 今日の画面に戻してから押してください");
+      if (!this.isToday(view) && !this.late.has(from)) return void new Notice("🧭 今日の画面に戻してから押してください");
       // 夜中で、まだ昨日の画面の時は、昨日に足すと2つに増えるので、今日の画面に移ってから探す
       if (this.stateOf(path) !== "running") await this.goToday(view);
       if (this.stateOf(path) === "running") return void new Notice("🧭 もう始まっています");
       await this.startCopy(view, path);
+      this.late.delete(from);
     } catch (e) {
       console.error("[お助け] 次のタスク", e);
       new Notice(`🧭 「${nameOf(path)}」を始められませんでした。一覧の ▶ を押してください`, 8000);
@@ -886,7 +889,8 @@ module.exports = class OtasukePlugin extends Plugin {
   /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる */
   drawThen(el, then, next, row) {
     const state = next ? this.stateOf(next) : "";
-    const button = row.classList.contains("completed") && ["idle", "none", "done"].includes(state) && this.isToday(this.view()) && !this.followed(row, next);
+    const id = row.getAttribute("data-instance-id");
+    const button = row.classList.contains("completed") && ["idle", "none", "done"].includes(state) && (this.isToday(this.view()) || this.late.has(id)) && !this.followed(row, next);
     const key = JSON.stringify([then, next, state, button]);
     if (el.dataset.key === key) return; // 同じなら描き直さない
     el.dataset.key = key;
@@ -896,7 +900,7 @@ module.exports = class OtasukePlugin extends Plugin {
     const name = nameOf(next);
     if (button) {
       const b = el.createEl("button", { cls: "otasuke-next-go mod-cta", text: `▶ 次：${name}`, attr: { type: "button" } });
-      b.addEventListener("click", (e) => { e.stopPropagation(); this.startNext(next); });
+      b.addEventListener("click", (e) => { e.stopPropagation(); this.startNext(next, id); });
       return;
     }
     const note = { running: "（実行中）", missing: "（見つかりません）" }[state] || "";
@@ -914,7 +918,11 @@ module.exports = class OtasukePlugin extends Plugin {
     const conf = this.conf(p.path);
     if (conf.mode === "if") {
       const stopped = this.instancesOf(p.path).some((i) => i.instanceId === p.id && i.state === "done");
-      if (stopped && this.isToday(this.view()) && ["idle", "none", "done"].includes(this.stateOf(conf.next))) new NextModal(this, p.path, conf).open();
+      if (stopped && ["idle", "none", "done"].includes(this.stateOf(conf.next))) {
+        this.late.add(p.id); // 日付をまたいで、朝になってから止めた時のため
+        this.schedule();
+        new NextModal(this, p.path, conf, p.id).open();
+      }
       return;
     }
     window.setTimeout(() => {
