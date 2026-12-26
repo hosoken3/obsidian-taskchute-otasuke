@@ -278,6 +278,7 @@ module.exports = class OtasukePlugin extends Plugin {
     this.viewIds = new WeakMap();
     this.viewCount = 0;
     this.hooked = new Set(); // showRecipeRunPopover を受け取っている画面
+    this.started = new Set(); // startInstance を受け取っている画面
     this.recipes = new Map(); // 行の下に出しているレシピ（画面と行 → 部品）
     this.warned = new Set();
 
@@ -307,6 +308,7 @@ module.exports = class OtasukePlugin extends Plugin {
     document.body.style.removeProperty("--otasuke-done");
     window.clearTimeout(this.timer);
     this.hooked.forEach((view) => delete view.showRecipeRunPopover); // 元の動きに戻す
+    this.started.forEach((view) => delete view.startInstance);
     [...this.recipes.keys()].forEach((id) => this.dropRecipe(id));
     if (this.writing) this.writing.stop();
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
@@ -364,39 +366,43 @@ module.exports = class OtasukePlugin extends Plugin {
     try {
       const now = this.idleToday();
       if (!now || now.day !== day) throw new Error("画面の日付が変わった");
-      const { view } = now;
-      await view.ensureDayStateForCurrentDate();
       const rows = now.rows.filter((i) => ids.has(i.instanceId) && i.state === "idle"); // 確認の間に始めた物は残す
-      const state = view.getCurrentDayState();
-      const at = Date.now();
-      const gone = new Set(rows.map((i) => i.instanceId));
-      const marks = rows.map((i) => ({ instanceId: i.instanceId, path: i.task.path, deletionType: "temporary", timestamp: at, deletedAt: at, taskId: i.task.taskId }));
-      const dups = (state.duplicatedInstances || []).filter((d) => gone.has(d.instanceId));
-      if (dups.length) state.duplicatedInstances = state.duplicatedInstances.filter((d) => !gone.has(d.instanceId));
-      // あとから足し直した時に2行にならないように、TaskChute と同じ「隠した」印も付ける。
-      // この印はタスク全体に効くので、実行済み・実行中の行があるタスクには付けない
-      const copies = new Set(dups.map((d) => d.instanceId));
-      const busy = new Set(view.taskInstances.filter((i) => !gone.has(i.instanceId)).map((i) => i.task.path));
-      const hidden = Array.isArray(state.hiddenRoutines) ? [...state.hiddenRoutines] : [];
-      for (const i of rows) {
-        const path = i.task.path;
-        if (copies.has(i.instanceId) || busy.has(path)) continue;
-        const same = hidden.findIndex((h) => h && (typeof h === "string" ? h === path : h.path === path && !h.instanceId));
-        if (same >= 0) hidden.splice(same, 1);
-        hidden.push({ path, instanceId: null, hiddenAt: at });
-      }
-      state.hiddenRoutines = hidden;
-      view.dayStateManager.setDeleted([...view.dayStateManager.getDeleted(day), ...marks], day);
-      await view.persistDayState(day);
+      await this.hideRows(now.view, day, rows, now.view.taskInstances.filter((i) => !rows.includes(i)));
       for (const v of this.views()) await v.reloadTasksAndRestore({ runBoundaryCheck: true });
       const left = this.idleToday();
-      const still = left ? left.rows.filter((i) => gone.has(i.instanceId)).length : 0;
+      const still = left ? left.rows.filter((i) => rows.some((r) => r.instanceId === i.instanceId)).length : 0;
       if (still) throw new Error(`${still}件が残った`);
       new Notice(`🧭 未実行の${rows.length}件を、今日の一覧から消しました`);
     } catch (e) {
       console.error("[お助け] 未実行を消す", e);
       new Notice("🧭 消せなかったタスクがあります。今日の一覧を見てください", 8000);
     }
+  }
+
+  /** その日の一覧から、渡した行だけを隠す。others は、その日に残る行。ノートには触らない */
+  async hideRows(view, day, rows, others) {
+    await view.ensureDayStateForDate(day);
+    const state = view.dayStateManager.getStateFor(day);
+    const at = Date.now();
+    const gone = new Set(rows.map((i) => i.instanceId));
+    const marks = rows.map((i) => ({ instanceId: i.instanceId, path: i.task.path, deletionType: "temporary", timestamp: at, deletedAt: at, taskId: i.task.taskId }));
+    const dups = (state.duplicatedInstances || []).filter((d) => gone.has(d.instanceId));
+    if (dups.length) state.duplicatedInstances = state.duplicatedInstances.filter((d) => !gone.has(d.instanceId));
+    // あとから足し直した時に2行にならないように、TaskChute と同じ「隠した」印も付ける。
+    // この印はタスク全体に効くので、実行済み・実行中の行があるタスクには付けない
+    const copies = new Set(dups.map((d) => d.instanceId));
+    const busy = new Set(others.map((i) => i.task.path));
+    const hidden = Array.isArray(state.hiddenRoutines) ? [...state.hiddenRoutines] : [];
+    for (const i of rows) {
+      const path = i.task.path;
+      if (copies.has(i.instanceId) || busy.has(path)) continue;
+      const same = hidden.findIndex((h) => h && (typeof h === "string" ? h === path : h.path === path && !h.instanceId));
+      if (same >= 0) hidden.splice(same, 1);
+      hidden.push({ path, instanceId: null, hiddenAt: at });
+    }
+    state.hiddenRoutines = hidden;
+    view.dayStateManager.setDeleted([...view.dayStateManager.getDeleted(day), ...marks], day);
+    await view.persistDayState(day);
   }
 
   askClearRoutines(done) {
@@ -579,36 +585,92 @@ module.exports = class OtasukePlugin extends Plugin {
     try {
       const view = this.view();
       if (!this.isToday(view)) return void new Notice("🧭 今日の画面に戻してから押してください");
-      let state = this.stateOf(path);
-      const now = new Date();
-      if (state !== "running" && view.getCurrentDateString() !== this.dayKey(now)) {
-        // 夜中で、まだ昨日の画面。昨日に足すと2つに増えるので、今日の画面に移ってから探す
-        view.currentDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        await view.reloadTasksAndRestore({ runBoundaryCheck: true });
-        if (view.taskHeaderController && view.taskHeaderController.refreshDateLabel) view.taskHeaderController.refreshDateLabel(); // 上の日付も今日に
-        state = this.stateOf(path);
-      }
-      if (state === "running") return void new Notice("🧭 もう始まっています");
-      if (state === "none") {
-        const day = view.getCurrentDateString();
-        await view.taskReuseService.reuseTaskAtDate(path, day);
-        view.invalidateDayStateCache(day);
-        await view.reloadTasksAndRestore({ runBoundaryCheck: true });
-      }
-      // 今日の一覧に同じタスクがあれば、必ず1つ複製してから始める。未実行の数は減らない
-      let next = this.instancesOf(path).filter((i) => i.state === (state === "none" ? "idle" : state)).pop();
-      if (state !== "none") {
-        const copy = await view.duplicateInstance(next, true, undefined, { suppressNotice: true });
-        if (!copy) throw new Error("複製できなかった");
-        // 未実行があれば複製の方を残す。TaskChute 3.1.9 は、複製だけが済むと元のルーティンを一覧から隠すため
-        if (state === "done") next = copy;
-      }
-      if (!next) throw new Error("一覧に見つからない");
-      await view.startInstance(next);
-      if (next.state !== "running") throw new Error("始まらなかった");
+      // 夜中で、まだ昨日の画面の時は、昨日に足すと2つに増えるので、今日の画面に移ってから探す
+      if (this.stateOf(path) !== "running") await this.goToday(view);
+      if (this.stateOf(path) === "running") return void new Notice("🧭 もう始まっています");
+      await this.startCopy(view, path);
     } catch (e) {
       console.error("[お助け] 次のタスク", e);
       new Notice(`🧭 「${nameOf(path)}」を始められませんでした。一覧の ▶ を押してください`, 8000);
+    } finally {
+      this.starting = false;
+      this.schedule();
+    }
+  }
+
+  /** 画面を今日に移す。もう今日なら何もしない */
+  async goToday(view) {
+    const now = new Date();
+    if (view.getCurrentDateString() === this.dayKey(now)) return;
+    view.currentDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    await view.reloadTasksAndRestore({ runBoundaryCheck: true });
+    if (view.taskHeaderController && view.taskHeaderController.refreshDateLabel) view.taskHeaderController.refreshDateLabel(); // 上の日付も今日に
+  }
+
+  /** 今日の画面で、一覧にある分を減らさずに始める。同じタスクがあれば、必ず1つ複製してから始める */
+  async startCopy(view, path) {
+    const rows = () => view.taskInstances.filter((i) => i && i.task && i.task.path === path);
+    const state = ["idle", "running", "done"].find((s) => rows().some((i) => i.state === s));
+    if (!state) {
+      const day = view.getCurrentDateString();
+      await view.taskReuseService.reuseTaskAtDate(path, day);
+      view.invalidateDayStateCache(day);
+      await view.reloadTasksAndRestore({ runBoundaryCheck: true });
+    }
+    let next = rows().filter((i) => i.state === (state || "idle")).pop();
+    if (!next) throw new Error("一覧に見つからない");
+    if (state) {
+      const copy = await view.duplicateInstance(next, true, undefined, { suppressNotice: true });
+      if (!copy) throw new Error("複製できなかった");
+      // 未実行があれば複製の方を残す。TaskChute 3.1.9 は、複製だけが済むと元のルーティンを一覧から隠すため
+      if (state !== "idle") next = copy;
+    }
+    await view.startInstance(next);
+    if (next.state !== "running") throw new Error("始まらなかった");
+  }
+
+  // ---- 昨日に残ったタスクを始める ----
+
+  /** ▶ を押すと、TaskChute は画面の startInstance を呼ぶ。前の日の画面の時だけ受け取る */
+  hookStart() {
+    const mine = this;
+    for (const view of this.views()) {
+      if (Object.prototype.hasOwnProperty.call(view, "startInstance")) continue;
+      const original = view.startInstance;
+      view.startInstance = function (inst) {
+        return mine.isLeftover(view, inst) ? mine.startLeftover(view, inst) : original.call(this, inst);
+      };
+      this.started.add(view);
+    }
+  }
+
+  /** 前の日に残った、ルーティンか複製の行か。ほかのタスクは今日の分とぶつからないので、TaskChute にまかせる */
+  isLeftover(view, inst) {
+    if (!inst || !inst.task || inst.state !== "idle" || view.getCurrentDateString() >= this.dayKey(new Date())) return false;
+    const file = this.app.vault.getAbstractFileByPath(inst.task.path);
+    if (!(file instanceof TFile)) return false;
+    const fm = (this.app.metadataCache.getFileCache(file) || {}).frontmatter || {};
+    if (fm.ai_task === true || fm.ai_task_session === true) return false;
+    return inst.task.isRoutine === true || inst.isDuplicate === true;
+  }
+
+  /** TaskChute は今日の同じタスクの行を実行中に変えてしまう。代わりに、今日に1つ足して始め、前の日の行を消す */
+  async startLeftover(view, inst) {
+    if (this.starting) return;
+    this.starting = true;
+    const day = view.getCurrentDateString();
+    const others = view.taskInstances.filter((i) => i !== inst);
+    let began = false;
+    try {
+      await this.goToday(view);
+      await this.startCopy(view, inst.task.path);
+      began = true;
+      await this.hideRows(view, day, [inst], others); // 始まってから消す。失敗しても、タスクは無くならない
+      for (const v of this.views()) if (v !== view && v.getCurrentDateString() === day) await v.reloadTasksAndRestore({ runBoundaryCheck: true });
+    } catch (e) {
+      console.error("[お助け] 前の日のタスク", e);
+      const name = nameOf(inst.task.path);
+      new Notice(began ? `🧭 「${name}」は始まりましたが、${day} の一覧に残っています` : `🧭 「${name}」を始められませんでした。${day} の一覧に残っています`, 8000);
     } finally {
       this.starting = false;
       this.schedule();
@@ -918,6 +980,7 @@ module.exports = class OtasukePlugin extends Plugin {
 
   /** 行の下に、レシピを出しておく。行は作り直されるので、そのたびに同じ部品を付け直す */
   decorateRecipes() {
+    this.hookStart();
     this.hookRecipe();
     const live = new Set();
     for (const view of this.views()) {
