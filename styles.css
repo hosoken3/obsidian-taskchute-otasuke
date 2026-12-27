@@ -33,6 +33,16 @@
   overflow-wrap: anywhere;
 }
 
+/* 行と「次はこれ」の一番下に出す時 */
+.otasuke-next > .otasuke-goal {
+  margin-top: 4px;
+  font-weight: var(--font-normal);
+}
+
+.otasuke-go .otasuke-goal {
+  margin-top: 16px;
+}
+
 .otasuke-field {
   display: grid;
   gap: 4px;

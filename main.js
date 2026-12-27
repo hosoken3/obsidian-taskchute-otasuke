@@ -25,7 +25,7 @@ const DEFAULT_ASK = ["現在地", "次の一手"];
 const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "〇〇を開いて、△△を1つ□□する。"];
 // プラグイン全体の設定（data.json）。hint が空なら DEFAULT_HINT を使う
 const DEFAULT_COLOR = "#2e9e5b";
-const DEFAULT_OPTS = { recipe: true, hint: ["", ""], done: true, color: DEFAULT_COLOR, skip: [] };
+const DEFAULT_OPTS = { recipe: true, goal: true, hint: ["", ""], done: true, color: DEFAULT_COLOR, skip: [] };
 const ROUTINE_KEYS = ["isRoutine", "routine_end", "obsidian_sync", "開始時刻"]; // ルーティンを外す時に変える所
 const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
 const ROW = ".task-item[data-task-path]";
@@ -93,6 +93,7 @@ class NextModal extends Modal {
     const go = this.contentEl.createEl("button", { cls: "mod-cta", text: add ? "▶ 今日の一覧に足して始める" : "▶ 始める" });
     go.addEventListener("click", () => { this.close(); this.plugin.startNext(this.conf.next, this.id); });
     this.contentEl.createEl("button", { text: "あとで" }).addEventListener("click", () => this.close());
+    this.plugin.addGoal(this.contentEl, this.plugin.shownGoal(this.from));
   }
   onClose() {
     this.contentEl.empty();
@@ -218,6 +219,10 @@ class OtasukeTab extends PluginSettingTab {
       .setName("レシピをタスクの下に出す")
       .setDesc("実行中のタスクの下に、チェックリストを出しておきます")
       .addToggle((t) => t.setValue(plugin.opts.recipe).onChange(async (v) => { await plugin.saveOpts({ recipe: v }); plugin.schedule(); }));
+    new Setting(containerEl)
+      .setName("🎯 ゴールを出す")
+      .setDesc("お助けの行・「次はこれ」の一番下と、コメントを書く画面に出します。ゴールをつないだタスクだけです")
+      .addToggle((t) => t.setValue(plugin.opts.goal).onChange(async (v) => { await plugin.saveOpts({ goal: v }); plugin.schedule(); }));
 
     const paint = async (change) => { await plugin.saveOpts(change); plugin.paintDone(); };
     let picker;
@@ -515,7 +520,16 @@ module.exports = class OtasukePlugin extends Plugin {
 
   goalOf(path) {
     const m = /^\[\[([^\]|#]+)/.exec(String(this.conf(path).goal || "").trim());
-    return m ? m[1].split("/").pop().replace(/^Goal\s*-\s*/, "").trim() : "";
+    return m ? nameOf(m[1].trim()).replace(/^Goal\s*-\s*/, "").trim() : "";
+  }
+
+  /** 画面に出すゴール。設定で OFF なら空 */
+  shownGoal(path) {
+    return this.opts.goal ? this.goalOf(path) : "";
+  }
+
+  addGoal(el, goal) {
+    if (goal) el.createDiv({ cls: "otasuke-goal", text: `🎯 ${goal}` });
   }
 
   /** ノートに書いた「次のタスク」→ パス。同じフォルダを先に見る。無ければ名前のまま返す */
@@ -874,9 +888,14 @@ module.exports = class OtasukePlugin extends Plugin {
         row.appendChild(el);
       }
       el.classList.toggle("otasuke-then", isIf);
-      if (isIf) return this.drawThen(el, then, next, row);
-      delete el.dataset.key;
-      if (el.textContent !== text) el.textContent = text;
+      const goal = this.shownGoal(path);
+      if (isIf) return this.drawThen(el, then, next, row, goal);
+      const key = JSON.stringify([text, goal]);
+      if (el.dataset.key === key) return;
+      el.dataset.key = key;
+      el.hidden = false;
+      el.textContent = text;
+      this.addGoal(el, goal);
     });
   }
 
@@ -921,19 +940,18 @@ module.exports = class OtasukePlugin extends Plugin {
     new Notice("🧭 今回だけ消しました。次の回はまた出ます");
   }
 
-  /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる */
-  drawThen(el, then, next, row) {
+  /** if-then の行: 文と「次のタスク」。終わったら「次」はボタンになる。一番下にゴール */
+  drawThen(el, then, next, row, goal) {
     const id = row.getAttribute("data-instance-id");
     if (this.opts.skip.includes(id)) next = "";
     const state = next ? this.stateOf(next) : "";
     const button = row.classList.contains("completed") && ["idle", "none", "done"].includes(state) && (this.isToday(this.view()) || this.late.has(id)) && !this.followed(row, next);
-    const key = JSON.stringify([then, next, state, button]);
+    const key = JSON.stringify([then, next, state, button, goal]);
     if (el.dataset.key === key) return; // 同じなら描き直さない
     el.dataset.key = key;
     el.textContent = "";
-    el.hidden = !then && !next; // 消した後に、すき間を残さない
+    el.hidden = !then && !next && !goal; // 消した後に、すき間を残さない
     if (then) el.createDiv({ text: `🧭 終わったら → ${then}` });
-    if (!next) return;
     const name = nameOf(next);
     if (button) {
       const line = el.createDiv({ cls: "otasuke-next-line" });
@@ -946,10 +964,11 @@ module.exports = class OtasukePlugin extends Plugin {
         e.stopPropagation();
         this.openPop(more, "今回だけ消す", () => this.skipNext(id));
       });
-      return;
+    } else if (next) {
+      const note = { running: "（実行中）", missing: "（見つかりません）" }[state] || "";
+      el.createDiv({ text: `🧭 次のタスク → ${name}${note}` });
     }
-    const note = { running: "（実行中）", missing: "（見つかりません）" }[state] || "";
-    el.createDiv({ text: `🧭 次のタスク → ${name}${note}` });
+    this.addGoal(el, goal);
   }
 
   /** ■ で終わったら、次の一手は 💬 を代わりに押す。if-then は「次はこれ」を出す */
@@ -1151,10 +1170,9 @@ module.exports = class OtasukePlugin extends Plugin {
 
     const { ask, hint } = this.conf(tap.path);
     const { answers, rest } = splitComment(area.value, ask);
-    const goal = this.goalOf(tap.path);
     const box = document.createElement("div");
     box.className = "otasuke-box";
-    if (goal) box.createDiv({ cls: "otasuke-goal", text: `🎯 ${goal}` });
+    this.addGoal(box, this.shownGoal(tap.path));
     const fields = ask.map((label, i) => {
       const wrap = box.createEl("label", { cls: "otasuke-field" });
       wrap.createSpan({ text: label });
