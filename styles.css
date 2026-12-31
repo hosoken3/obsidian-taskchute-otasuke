@@ -250,3 +250,27 @@ body.otasuke-done :is(.task-item.completed, .otasuke-sample) {
 .otasuke-pop span {
   display: inline-flex;
 }
+
+/* 今年の目標: 一覧のすぐ上 */
+.otasuke-year {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  background: var(--background-secondary);
+  border-left: 4px solid var(--interactive-accent);
+  border-radius: 8px;
+  font-weight: var(--font-semibold);
+  line-height: 1.5;
+}
+
+/* たくさん書いても、一覧の場所を残す */
+.otasuke-year > div {
+  flex: 1;
+  min-width: 0;
+  max-height: 7.5em;
+  overflow-y: auto;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}

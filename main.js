@@ -25,7 +25,7 @@ const DEFAULT_ASK = ["現在地", "次の一手"];
 const DEFAULT_HINT = ["〇〇まではできた。でも△△がまだ。", "〇〇を開いて、△△を1つ□□する。"];
 // プラグイン全体の設定（data.json）。hint が空なら DEFAULT_HINT を使う
 const DEFAULT_COLOR = "#2e9e5b";
-const DEFAULT_OPTS = { recipe: true, goal: true, hint: ["", ""], done: true, color: DEFAULT_COLOR, skip: [] };
+const DEFAULT_OPTS = { year: true, yearText: "", recipe: true, goal: true, hint: ["", ""], done: true, color: DEFAULT_COLOR, skip: [] };
 const ROUTINE_KEYS = ["isRoutine", "routine_end", "obsidian_sync", "開始時刻"]; // ルーティンを外す時に変える所
 const DEFAULT_THEN = "例：デイリーノートに1分しゃべる";
 const ROW = ".task-item[data-task-path]";
@@ -215,6 +215,15 @@ class OtasukeTab extends PluginSettingTab {
     const { containerEl, plugin } = this;
     containerEl.empty();
     containerEl.addClass("otasuke-tab");
+    const year = async (change) => { await plugin.saveOpts(change); plugin.schedule(); };
+    new Setting(containerEl)
+      .setName("🏔️ 今年の目標を出す")
+      .setDesc("一覧の一番上（「時間指定なし」の上）に、いつも出しておきます。空なら何も出ません")
+      .addToggle((t) => t.setValue(plugin.opts.year).onChange((v) => year({ year: v })));
+    new Setting(containerEl).setName("今年の目標").setDesc("改行すると、いくつでも書けます").setClass("otasuke-hint").addTextArea((t) => {
+      t.setPlaceholder("例：毎朝1ページ書く").setValue(plugin.opts.yearText).onChange((v) => year({ yearText: v }));
+      t.inputEl.rows = 3;
+    });
     new Setting(containerEl)
       .setName("レシピをタスクの下に出す")
       .setDesc("実行中のタスクの下に、チェックリストを出しておきます")
@@ -269,6 +278,7 @@ module.exports = class OtasukePlugin extends Plugin {
   async onload() {
     const saved = (await this.loadData()) || {};
     this.opts = { ...DEFAULT_OPTS, ...saved, hint: DEFAULT_HINT.map((_, i) => oneLine((saved.hint || [])[i])) };
+    if (typeof this.opts.yearText !== "string") this.opts.yearText = "";
     if (!Array.isArray(this.opts.skip)) this.opts.skip = [];
     if (!/^#[0-9a-f]{6}$/i.test(this.opts.color)) this.opts.color = DEFAULT_COLOR;
     this.paintDone();
@@ -322,7 +332,7 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.writing) this.writing.stop();
     // 書きかけの画面を開いたまま止まっても、前に書いた文を失わない
     document.querySelectorAll(".otasuke-box").forEach((box) => box.otasukeRestore && box.otasukeRestore());
-    document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu").forEach((el) => el.remove());
+    document.querySelectorAll(".otasuke-box, .otasuke-next, .otasuke-menu, .otasuke-year").forEach((el) => el.remove());
     document.querySelectorAll(".otasuke-on").forEach((el) => el.classList.remove("otasuke-on"));
   }
 
@@ -857,7 +867,7 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.timer) return;
     this.timer = window.setTimeout(() => {
       this.timer = 0;
-      for (const step of ["decorateRows", "decorateRecipes", "afterStop", "addMenu", "afterClose", "fillModal"]) {
+      for (const step of ["showYear", "decorateRows", "decorateRecipes", "afterStop", "addMenu", "afterClose", "fillModal"]) {
         // 1 つが壊れても、他は動かす
         try { this[step](); } catch (err) { console.error(`[お助け] ${step}`, err); this.warn(step, "お助けの一部が動いていません。TaskChute はそのまま使えます"); }
       }
@@ -868,6 +878,25 @@ module.exports = class OtasukePlugin extends Plugin {
     if (this.warned.has(key)) return;
     this.warned.add(key);
     new Notice(`🧭 ${text}`, 8000);
+  }
+
+  /** 今年の目標。TaskChute が描き直す一覧の中ではなく、すぐ上に置く（描き直しで消えず、送っても見えている） */
+  showYear() {
+    const text = this.opts.year ? this.opts.yearText.trim() : "";
+    for (const view of this.views()) {
+      const list = view.containerEl.querySelector(".task-list-container > .task-list");
+      if (!list) continue;
+      let el = list.parentElement.querySelector(":scope > .otasuke-year");
+      if (!text) { if (el) el.remove(); continue; }
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "otasuke-year";
+        el.createSpan({ text: "🏔️" });
+        el.createDiv();
+        list.before(el);
+      }
+      if (el.lastChild.textContent !== text) el.lastChild.textContent = text;
+    }
   }
 
   decorateRows() {
